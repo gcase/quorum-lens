@@ -40,6 +40,16 @@
         <span>MANAGED CLUSTERS</span>
         <span id="cluster-count-pill" class="muted">0</span>
       </div>
+      <div class="cluster-filter-wrap">
+        <input
+          id="cluster-filter-input"
+          class="cluster-filter-input"
+          type="search"
+          placeholder="Filter clusters by name…"
+          autocomplete="off"
+          aria-label="Filter clusters by name"
+        />
+      </div>
       <div id="cluster-nav-list" class="cluster-list"></div>
 
       <div class="sidebar-footer">
@@ -47,7 +57,7 @@
           <div class="sim-title">Cost &amp; Threshold Model</div>
           <label class="sim-field">
             <span>Storage ($/GB-mo)</span>
-            <input id="input-cost-rate" type="number" min="0.01" max="2.00" step="0.01" value="0.12" />
+            <input id="input-cost-rate" type="number" min="0.01" max="2.00" step="0.01" value="0.05" />
           </label>
           <label class="sim-field">
             <span>Hot Disk Threshold (<span id="label-hot-pct">75</span>%)</span>
@@ -78,6 +88,23 @@
           <button id="btn-refresh" class="btn btn-primary" type="button">↻ Refresh</button>
         </div>
       </header>
+
+      <!-- Non-Blocking Parallel Loading Progress Banner -->
+      <div id="loading-banner" class="loading-banner hidden">
+        <div class="loading-banner-left">
+          <span class="spinner" aria-hidden="true"></span>
+          <div>
+            <div id="loading-banner-title" class="loading-banner-title">Loading Kafka clusters in parallel…</div>
+            <div id="loading-banner-sub" class="loading-banner-sub">Ready clusters can be inspected immediately while remaining clusters finish loading.</div>
+          </div>
+        </div>
+        <div class="loading-progress-wrap">
+          <span id="loading-banner-pct" class="mono muted" style="font-size:12px">0 / 0 ready</span>
+          <div class="loading-progress-track">
+            <div id="loading-progress-bar" class="loading-progress-fill" style="width:0%"></div>
+          </div>
+        </div>
+      </div>
 
       <!-- KPI Summary Strip -->
       <section id="kpi-strip" class="kpi-strip"></section>

@@ -3,8 +3,8 @@
 #   ./gradlew run --args="--config=config/clusters.yaml"
 
 analysis:
-  # Used to estimate monthly/annual storage savings (e.g., AWS gp3/EBS + replication overhead)
-  storageCostPerGbMonthUsd: 0.12
+  # Used to estimate monthly/annual storage savings (default: $0.05/GB-month)
+  storageCostPerGbMonthUsd: 0.05
   # Flag broker as hot when disk usage exceeds this % OR exceeds cluster mean by skew ratio
   brokerHotUsageThresholdPct: 75.0
   brokerDiskSkewRatioThreshold: 1.25
@@ -15,6 +15,8 @@ analysis:
   overPartitionedMaxAvgPartitionMb: 5.0
   # Snapshot cache TTL to avoid hammering AdminClient on busy clusters
   cacheTtlSeconds: 60
+  # Max clusters inspected in parallel during startup and fleet refreshes
+  maxConcurrentInspections: 5
 
 clusters:
   - id: local-kraft-sandbox
@@ -29,7 +31,24 @@ clusters:
       request.timeout.ms: "10000"
       default.api.timeout.ms: "15000"
 
-  # Example: Production cluster with SASL/SCRAM-SHA-512 over TLS
+  # Example: Production Kafka 3.9 cluster running ZooKeeper (with optional live ZK ensemble probe)
+  # - id: prod-us-west-billing-zk
+  #   name: Prod US-West Billing (3.9 ZK)
+  #   environment: PROD
+  #   region: us-west-2
+  #   bootstrapServers: b-1.billing.kafka.internal:9096,b-2.billing.kafka.internal:9096
+  #   metadataMode: ZOOKEEPER # or AUTO (auto-detects ZooKeeper if DescribeQuorum is unsupported)
+  #   zookeeperConnect: zk-1.billing.internal:2181,zk-2.billing.internal:2181,zk-3.billing.internal:2181
+  #   defaultBrokerDiskCapacityGb: 1500
+  #   properties:
+  #     security.protocol: SASL_SSL
+  #     sasl.mechanism: SCRAM-SHA-512
+  #     sasl.jaas.config: >-
+  #       org.apache.kafka.common.security.scram.ScramLoginModule required
+  #       username="${KAFKA_BILLING_USER}"
+  #       password="${KAFKA_BILLING_PASS}";
+
+  # Example: Production Kafka 4.x KRaft cluster with SASL/SCRAM-SHA-512 over TLS
   # - id: prod-us-east-orders
   #   name: Prod US-East Orders
   #   environment: PROD

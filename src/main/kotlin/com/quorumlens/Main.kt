@@ -43,7 +43,7 @@ fun main(args: Array<String>) {
             } else {
                 logger.info("Starting QuorumLens in Demo mode (pass --config=config/clusters.yaml to connect to live Kafka clusters).")
             }
-            Triple(DemoClusters.allInspectors(), AnalysisConfig(), "DEMO")
+            Triple(DemoClusters.allInspectors(simulateLatency = true), AnalysisConfig(), "DEMO")
         }
 
     val registry = ClusterRegistry(inspectors, analysisConfig)
@@ -56,5 +56,5 @@ fun main(args: Array<String>) {
         try { registry.close() } catch (_: Exception) {}
     })
 
-    logger.info("QuorumLens ($modeLabel, read-only) listening on http://localhost:$port")
+    logger.info("QuorumLens ($modeLabel, read-only, concurrency=${analysisConfig.maxConcurrentInspections}) listening on http://localhost:$port")
 }

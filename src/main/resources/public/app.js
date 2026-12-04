@@ -4,19 +4,25 @@
     backendModeLabel: "DEMO",
     activeView: "fleet", // "fleet" or clusterId
     activeTab: "quorum", // "quorum" | "brokers" | "topics" | "waste"
-    costRate: 0.12,
+    costRate: 0.05,
     hotDiskPct: 75,
+    clusterFilter: "",
     topicSearch: "",
     topicFilter: "all", // all | urp | az | unused | waste
     recFilter: "all",
     overview: null,
-    snapshots: {}
+    snapshots: {},
+    inFlightFetches: new Set(),
+    pollTimer: null,
+    cancelDemoLoader: null,
+    syncedLiveCostRate: false
   };
 
   const els = {
     navFleetBtn: document.getElementById("nav-fleet-btn"),
     fleetBadgeCount: document.getElementById("fleet-badge-count"),
     clusterCountPill: document.getElementById("cluster-count-pill"),
+    clusterFilterInput: document.getElementById("cluster-filter-input"),
     clusterNavList: document.getElementById("cluster-nav-list"),
     inputCostRate: document.getElementById("input-cost-rate"),
     inputHotPct: document.getElementById("input-hot-pct"),
@@ -27,6 +33,11 @@
     modePill: document.getElementById("mode-pill"),
     pageTitle: document.getElementById("page-title"),
     pageSubtitle: document.getElementById("page-subtitle"),
+    loadingBanner: document.getElementById("loading-banner"),
+    loadingBannerTitle: document.getElementById("loading-banner-title"),
+    loadingBannerSub: document.getElementById("loading-banner-sub"),
+    loadingBannerPct: document.getElementById("loading-banner-pct"),
+    loadingProgressBar: document.getElementById("loading-progress-bar"),
     kpiStrip: document.getElementById("kpi-strip"),
     clusterTabs: document.getElementById("cluster-tabs"),
     workspace: document.getElementById("workspace"),
@@ -71,13 +82,50 @@
     return (ms / 1000).toFixed(1) + "s";
   }
 
-  function healthDotClass(health) {
-    if (health === "HEALTHY") return "dot-ok";
-    if (health === "DEGRADED") return "dot-warn";
+  function isClusterLoading(summary) {
+    return !summary || summary.loadState === "LOADING" || summary.health === "LOADING";
+  }
+
+  function matchesClusterFilter(cluster) {
+    const q = state.clusterFilter.trim().toLowerCase();
+    if (!q) return true;
+    return (
+      cluster.name.toLowerCase().includes(q) ||
+      cluster.id.toLowerCase().includes(q) ||
+      (cluster.region || "").toLowerCase().includes(q) ||
+      (cluster.environment || "").toLowerCase().includes(q) ||
+      (cluster.metadataMode || "").toLowerCase().includes(q)
+    );
+  }
+
+  function quorumPill(quorumStatus, metadataMode) {
+    const isZk = (metadataMode || "").toUpperCase() === "ZOOKEEPER";
+    if (quorumStatus === "ZOOKEEPER_LEGACY") {
+      return `<span class="pill pill-info">ZK 3.9</span>`;
+    }
+    if (quorumStatus === "HEALTHY") {
+      return `<span class="pill pill-ok">${isZk ? "ZK HEALTHY" : "KRAFT OK"}</span>`;
+    }
+    if (quorumStatus === "DEGRADED") {
+      return `<span class="pill pill-warn">${isZk ? "ZK DEGRADED" : "DEGRADED"}</span>`;
+    }
+    if (quorumStatus === "NO_QUORUM") {
+      return `<span class="pill pill-crit">${isZk ? "ZK NO QUORUM" : "NO QUORUM"}</span>`;
+    }
+    return `<span class="pill pill-neutral">${esc(quorumStatus || "UNKNOWN")}</span>`;
+  }
+
+  function healthDotClass(summary) {
+    if (isClusterLoading(summary)) return "dot-loading";
+    if (summary.health === "HEALTHY") return "dot-ok";
+    if (summary.health === "DEGRADED") return "dot-warn";
     return "dot-crit";
   }
 
   function healthPill(health) {
+    if (health === "LOADING") {
+      return `<span class="pill pill-info"><span class="spinner spinner-sm"></span> LOADING</span>`;
+    }
     const cls = health === "HEALTHY" ? "pill-ok" : health === "DEGRADED" ? "pill-warn" : "pill-crit";
     return `<span class="pill ${cls}">${esc(health)}</span>`;
   }
@@ -135,8 +183,21 @@
     showToast(`Downloaded ${filename}`);
   }
 
-  // Data Loading (auto-detects http4k backend vs standalone Demo mode)
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearTimeout(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  // Data Loading (auto-detects http4k backend vs standalone Demo mode; always non-blocking)
   async function initData(forceRefresh = false) {
+    stopPolling();
+    if (state.cancelDemoLoader) {
+      state.cancelDemoLoader();
+      state.cancelDemoLoader = null;
+    }
+
     if (window.location.protocol !== "file:") {
       try {
         const healthRes = await fetch("/api/health", { cache: "no-store" });
@@ -144,9 +205,8 @@
           const h = await healthRes.json();
           state.mode = "LIVE";
           state.backendModeLabel = h.mode || "LIVE";
-          await loadFromBackend(forceRefresh);
           updateConnectionUI();
-          render();
+          await fetchOverviewFromBackend(forceRefresh);
           return;
         }
       } catch {
@@ -155,48 +215,136 @@
     }
 
     state.mode = "DEMO";
-    rebuildDemoState();
     updateConnectionUI();
-    render();
+    startDemoProgressiveLoad();
   }
 
-  async function loadFromBackend(forceRefresh = false) {
-    const q = forceRefresh ? "?refresh=true" : "";
-    const ovRes = await fetch("/api/overview" + q);
-    state.overview = await ovRes.json();
-    const snaps = {};
-    await Promise.all(
-      state.overview.clusters.map(async (c) => {
-        const res = await fetch(`/api/clusters/${encodeURIComponent(c.id)}`);
-        if (res.ok) snaps[c.id] = await res.json();
-      })
+  function startDemoProgressiveLoad() {
+    if (state.cancelDemoLoader) state.cancelDemoLoader();
+    state.cancelDemoLoader = window.QuorumLensMock.startProgressiveDemoLoad(
+      {
+        storageCostPerGbMonthUsd: state.costRate,
+        brokerHotUsageThresholdPct: state.hotDiskPct,
+        maxConcurrentInspections: 5
+      },
+      ({ overview, snapshots }) => {
+        state.overview = overview;
+        state.snapshots = snapshots;
+        render();
+      }
     );
-    state.snapshots = snaps;
   }
 
-  function rebuildDemoState() {
+  function rebuildDemoImmediate() {
+    if (state.cancelDemoLoader) {
+      state.cancelDemoLoader();
+      state.cancelDemoLoader = null;
+    }
     const built = window.QuorumLensMock.buildDemoState({
       storageCostPerGbMonthUsd: state.costRate,
-      brokerHotUsageThresholdPct: state.hotDiskPct
+      brokerHotUsageThresholdPct: state.hotDiskPct,
+      maxConcurrentInspections: 5
     });
     state.overview = built.overview;
     state.snapshots = built.snapshots;
+    render();
+  }
+
+  async function fetchOverviewFromBackend(forceRefresh = false) {
+    const endpoint = forceRefresh ? "/api/refresh" : "/api/overview";
+    const opts = forceRefresh ? { method: "POST" } : { cache: "no-store" };
+    const ovRes = await fetch(endpoint, opts);
+    if (!ovRes.ok) return;
+    const ov = await ovRes.json();
+    state.overview = ov;
+
+    if (!state.syncedLiveCostRate && typeof ov.storageCostPerGbMonthUsd === "number") {
+      state.costRate = ov.storageCostPerGbMonthUsd;
+      els.inputCostRate.value = ov.storageCostPerGbMonthUsd.toFixed(2);
+      state.syncedLiveCostRate = true;
+    }
+
+    // If a cluster just transitioned to READY (or refreshed) and is currently open, fetch its detail snapshot
+    if (state.activeView !== "fleet") {
+      const activeSummary = ov.clusters.find((c) => c.id === state.activeView);
+      const cached = state.snapshots[state.activeView];
+      const needsDetail =
+        activeSummary &&
+        !isClusterLoading(activeSummary) &&
+        (!cached || isClusterLoading(cached.summary) || cached.summary.fetchedAt !== activeSummary.fetchedAt);
+      if (needsDetail) {
+        fetchClusterDetailFromBackend(state.activeView);
+      }
+    } else {
+      // Lazily fetch top ready clusters with findings (capped at 5) for Fleet Priority Findings without hammering 100s of clusters
+      const candidates = ov.clusters
+        .filter((c) => !isClusterLoading(c) && c.recommendationCount > 0)
+        .filter((c) => {
+          const cached = state.snapshots[c.id];
+          return !cached || isClusterLoading(cached.summary) || cached.summary.fetchedAt !== c.fetchedAt;
+        })
+        .slice(0, 5);
+      candidates.forEach((c) => fetchClusterDetailFromBackend(c.id));
+    }
+
+    render();
+
+    const anyRefreshing = ov.clusters.some((c) => c.refreshing);
+    if (ov.loadingClusters > 0 || anyRefreshing) {
+      stopPolling();
+      state.pollTimer = setTimeout(() => fetchOverviewFromBackend(false), 900);
+    } else {
+      stopPolling();
+    }
+  }
+
+  async function fetchClusterDetailFromBackend(clusterId, forceRefresh = false) {
+    const key = clusterId + (forceRefresh ? ":refresh" : "");
+    if (state.inFlightFetches.has(key)) return;
+    state.inFlightFetches.add(key);
+    try {
+      const url = forceRefresh
+        ? `/api/clusters/${encodeURIComponent(clusterId)}/refresh`
+        : `/api/clusters/${encodeURIComponent(clusterId)}`;
+      const res = await fetch(url, forceRefresh ? { method: "POST" } : { cache: "no-store" });
+      if (res.ok) {
+        state.snapshots[clusterId] = await res.json();
+        render();
+      }
+    } finally {
+      state.inFlightFetches.delete(key);
+    }
   }
 
   function updateConnectionUI() {
     if (state.mode === "LIVE") {
       els.connDot.className = "status-dot dot-ok";
       els.connModeLabel.textContent = `http4k API (${state.backendModeLabel})`;
-      els.connSubLabel.textContent = "Connected to /api/* backend";
+      els.connSubLabel.textContent = "Parallel non-blocking /api/*";
       els.modePill.className = "pill pill-live";
       els.modePill.textContent = `HTTP4K ${state.backendModeLabel}`;
     } else {
       els.connDot.className = "status-dot dot-info";
       els.connModeLabel.textContent = "Standalone Demo Engine";
-      els.connSubLabel.textContent = "Zero-install browser preview";
+      els.connSubLabel.textContent = "5-worker simulated loader";
       els.modePill.className = "pill pill-demo";
       els.modePill.textContent = "STANDALONE DEMO";
     }
+  }
+
+  function renderLoadingBanner() {
+    const ov = state.overview;
+    if (!ov || ov.loadingClusters <= 0) {
+      els.loadingBanner.classList.add("hidden");
+      return;
+    }
+    const pct = ov.clusterCount > 0 ? Math.round((ov.readyClusters / ov.clusterCount) * 100) : 0;
+    const conc = ov.maxConcurrentInspections || 5;
+    els.loadingBanner.classList.remove("hidden");
+    els.loadingBannerTitle.textContent = `Inspecting Kafka clusters in parallel (${conc} at a time)…`;
+    els.loadingBannerSub.textContent = `${ov.loadingClusters} remaining — clusters marked ready can be inspected right away.`;
+    els.loadingBannerPct.textContent = `${ov.readyClusters} / ${ov.clusterCount} ready`;
+    els.loadingProgressBar.style.width = `${Math.max(6, pct)}%`;
   }
 
   // Rendering: Sidebar
@@ -206,34 +354,59 @@
 
     const totalAlerts = ov.totalUnderReplicatedPartitions + ov.totalAzViolations + ov.totalHotBrokers;
     els.fleetBadgeCount.textContent = totalAlerts;
-    els.clusterCountPill.textContent = ov.clusterCount;
     els.navFleetBtn.classList.toggle("active", state.activeView === "fleet");
 
-    els.clusterNavList.innerHTML = ov.clusters
+    const filteredClusters = ov.clusters.filter(matchesClusterFilter);
+    const hasFilter = state.clusterFilter.trim().length > 0;
+    if (hasFilter) {
+      els.clusterCountPill.textContent = `${filteredClusters.length}/${ov.clusterCount}`;
+    } else if (ov.loadingClusters > 0) {
+      els.clusterCountPill.textContent = `${ov.readyClusters}/${ov.clusterCount} ready`;
+    } else {
+      els.clusterCountPill.textContent = `${ov.clusterCount} ready`;
+    }
+
+    if (filteredClusters.length === 0) {
+      els.clusterNavList.innerHTML = `<div class="muted" style="font-size:12px;padding:12px 8px;text-align:center">No clusters match "${esc(state.clusterFilter)}"</div>`;
+      return;
+    }
+
+    els.clusterNavList.innerHTML = filteredClusters
       .map((c) => {
         const active = state.activeView === c.id ? "active" : "";
+        const loading = isClusterLoading(c);
         const envCls = c.environment === "PROD" ? "pill-purple" : c.environment === "STAGING" ? "pill-info" : "pill-neutral";
+
+        let metaLine = "";
         const badges = [];
-        if (c.offlinePartitions > 0) badges.push(`<span class="pill pill-crit">${c.offlinePartitions} OFFLINE</span>`);
-        if (c.underReplicatedPartitions > 0) badges.push(`<span class="pill pill-crit">${c.underReplicatedPartitions} URP</span>`);
-        if (c.quorumStatus === "DEGRADED" || c.quorumStatus === "NO_QUORUM") badges.push(`<span class="pill pill-warn">QUORUM</span>`);
-        if (c.azViolationCount > 0) badges.push(`<span class="pill pill-warn">${c.azViolationCount} AZ</span>`);
-        if (c.hotBrokerCount > 0) badges.push(`<span class="pill pill-warn">${c.hotBrokerCount} HOT DISK</span>`);
-        if (badges.length === 0) badges.push(`<span class="pill pill-ok">CLEAN</span>`);
+        if (loading) {
+          metaLine = `<span>${esc(c.region || "connecting")}</span><span class="mono text-accent">loading…</span>`;
+          badges.push(`<span class="pill pill-info"><span class="spinner spinner-sm"></span> LOADING</span>`);
+        } else if (c.loadState === "UNREACHABLE" || c.health === "UNREACHABLE") {
+          metaLine = `<span>${esc(c.region || "")}</span><span class="mono text-crit">error</span>`;
+          badges.push(`<span class="pill pill-crit">UNREACHABLE</span>`);
+        } else {
+          metaLine = `<span>${c.brokerCount} brokers · ${c.topicCount} topics</span><span class="mono">${formatUsd(c.estimatedMonthlySavingsUsd)}/mo</span>`;
+          if (c.refreshing) badges.push(`<span class="pill pill-info"><span class="spinner spinner-sm"></span> SYNC</span>`);
+          if (c.metadataMode === "ZOOKEEPER") badges.push(`<span class="pill pill-info">ZK 3.9</span>`);
+          if (c.offlinePartitions > 0) badges.push(`<span class="pill pill-crit">${c.offlinePartitions} OFFLINE</span>`);
+          if (c.underReplicatedPartitions > 0) badges.push(`<span class="pill pill-crit">${c.underReplicatedPartitions} URP</span>`);
+          if (c.quorumStatus === "DEGRADED" || c.quorumStatus === "NO_QUORUM") badges.push(`<span class="pill pill-warn">QUORUM</span>`);
+          if (c.azViolationCount > 0) badges.push(`<span class="pill pill-warn">${c.azViolationCount} AZ</span>`);
+          if (c.hotBrokerCount > 0) badges.push(`<span class="pill pill-warn">${c.hotBrokerCount} HOT DISK</span>`);
+          if (badges.length === 0) badges.push(`<span class="pill pill-ok">READY</span>`);
+        }
 
         return `
-          <button class="cluster-card-nav ${active}" data-cluster-id="${esc(c.id)}" type="button">
+          <button class="cluster-card-nav ${active} ${loading ? "is-loading" : ""}" data-cluster-id="${esc(c.id)}" type="button">
             <div class="cluster-nav-top">
               <span class="cluster-nav-name">
-                <span class="status-dot ${healthDotClass(c.health)}"></span>
+                <span class="status-dot ${healthDotClass(c)}"></span>
                 <span>${esc(c.name)}</span>
               </span>
               <span class="pill ${envCls}">${esc(c.environment)}</span>
             </div>
-            <div class="cluster-nav-meta">
-              <span>${c.brokerCount} brokers · ${c.topicCount} topics</span>
-              <span class="mono">${formatUsd(c.estimatedMonthlySavingsUsd)}/mo</span>
-            </div>
+            <div class="cluster-nav-meta">${metaLine}</div>
             <div class="cluster-mini-pills">${badges.join("")}</div>
           </button>
         `;
@@ -241,37 +414,93 @@
       .join("");
 
     els.clusterNavList.querySelectorAll(".cluster-card-nav").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.activeView = btn.dataset.clusterId;
-        state.topicSearch = "";
-        state.topicFilter = "all";
-        state.recFilter = "all";
-        render();
-      });
+      btn.addEventListener("click", () => selectCluster(btn.dataset.clusterId));
     });
+  }
+
+  function selectCluster(clusterId) {
+    state.activeView = clusterId;
+    state.topicSearch = "";
+    state.topicFilter = "all";
+    state.recFilter = "all";
+    if (state.mode === "LIVE" && !state.snapshots[clusterId]) {
+      fetchClusterDetailFromBackend(clusterId);
+    }
+    render();
   }
 
   // Rendering: Main
   function render() {
     renderSidebar();
+    renderLoadingBanner();
     if (!state.overview) return;
 
     if (state.activeView === "fleet") {
       els.clusterTabs.classList.add("hidden");
       renderFleetView();
     } else {
-      els.clusterTabs.classList.remove("hidden");
-      els.clusterTabs.querySelectorAll(".tab").forEach((t) => {
-        t.classList.toggle("active", t.dataset.tab === state.activeTab);
-      });
-      renderClusterView(state.snapshots[state.activeView]);
+      const summary = state.overview.clusters.find((c) => c.id === state.activeView);
+      const snap = state.snapshots[state.activeView];
+      if (!snap || isClusterLoading(snap.summary) || (summary && isClusterLoading(summary))) {
+        els.clusterTabs.classList.add("hidden");
+        renderClusterLoadingView(summary || snap?.summary);
+      } else if (snap.summary.loadState === "UNREACHABLE" || snap.summary.health === "UNREACHABLE") {
+        els.clusterTabs.classList.add("hidden");
+        renderClusterUnreachableView(snap.summary);
+      } else {
+        els.clusterTabs.classList.remove("hidden");
+        els.clusterTabs.querySelectorAll(".tab").forEach((t) => {
+          t.classList.toggle("active", t.dataset.tab === state.activeTab);
+        });
+        renderClusterView(snap);
+      }
     }
+  }
+
+  function renderClusterLoadingView(summary) {
+    const name = summary?.name || state.activeView;
+    els.pageTitle.textContent = name;
+    els.pageSubtitle.innerHTML = `<span class="mono">${esc(summary?.bootstrapServers || "")}</span> · ${esc(summary?.region || "")}`;
+    els.kpiStrip.innerHTML = "";
+    els.workspace.innerHTML = `
+      <div class="panel loading-state-panel">
+        <span class="spinner" style="width:28px;height:28px;border-width:3px"></span>
+        <div style="font-size:16px;font-weight:700">Loading ${esc(name)}…</div>
+        <div class="muted" style="max-width:460px">
+          Inspecting KRaft quorum, broker log directories, partition AZ placement, and consumer groups in the background.
+          Other ready clusters in the sidebar remain fully interactive.
+        </div>
+      </div>
+    `;
+  }
+
+  function renderClusterUnreachableView(summary) {
+    els.pageTitle.textContent = summary.name;
+    els.pageSubtitle.innerHTML = `<span class="mono">${esc(summary.bootstrapServers)}</span> · ${esc(summary.region)}`;
+    els.kpiStrip.innerHTML = "";
+    els.workspace.innerHTML = `
+      <div class="panel loading-state-panel">
+        <span class="pill pill-crit" style="font-size:12px">UNREACHABLE</span>
+        <div style="font-size:16px;font-weight:700">Could not inspect ${esc(summary.name)}</div>
+        <div class="muted mono" style="max-width:560px;font-size:12px">${esc(summary.error || "Unable to connect to Kafka bootstrap servers")}</div>
+        <button id="btn-retry-cluster" class="btn btn-primary" type="button">↻ Retry Connection</button>
+      </div>
+    `;
+    document.getElementById("btn-retry-cluster")?.addEventListener("click", () => {
+      if (state.mode === "LIVE") {
+        fetchClusterDetailFromBackend(summary.id, true);
+        fetchOverviewFromBackend(false);
+      }
+    });
   }
 
   function renderFleetView() {
     const ov = state.overview;
     els.pageTitle.textContent = "Multi-Cluster Fleet Overview";
-    els.pageSubtitle.textContent = `Monitoring ${ov.clusterCount} Kafka clusters · ${ov.totalBrokers} brokers · ${ov.totalTopics} topics · ${ov.totalPartitions} partitions`;
+    const statusNote = ov.loadingClusters > 0
+      ? `${ov.readyClusters}/${ov.clusterCount} clusters ready (${ov.loadingClusters} loading)`
+      : `${ov.clusterCount} clusters ready`;
+    els.pageSubtitle.textContent = `${statusNote} · ${ov.totalBrokers} brokers · ${ov.totalTopics} topics · ${ov.totalPartitions} partitions`;
 
     const urpTone = ov.totalOfflinePartitions > 0 || ov.totalUnderReplicatedPartitions > 0 ? "kpi-crit" : "kpi-ok";
     const azTone = ov.totalAzViolations > 0 ? "kpi-warn" : "kpi-ok";
@@ -279,9 +508,9 @@
 
     els.kpiStrip.innerHTML = `
       <div class="kpi-card ${ov.criticalClusters > 0 ? "kpi-crit" : ov.degradedClusters > 0 ? "kpi-warn" : "kpi-ok"}">
-        <div class="kpi-label">Fleet Health</div>
-        <div class="kpi-value">${ov.healthyClusters}/${ov.clusterCount}</div>
-        <div class="kpi-sub">${ov.degradedClusters} degraded · ${ov.criticalClusters} critical</div>
+        <div class="kpi-label">Clusters Ready</div>
+        <div class="kpi-value">${ov.readyClusters}/${ov.clusterCount}</div>
+        <div class="kpi-sub">${ov.healthyClusters} healthy · ${ov.degradedClusters} degraded · ${ov.criticalClusters} critical${ov.loadingClusters > 0 ? ` · ${ov.loadingClusters} loading` : ""}</div>
       </div>
       <div class="kpi-card ${urpTone}">
         <div class="kpi-label">URP / Offline</div>
@@ -301,33 +530,40 @@
       <div class="kpi-card kpi-accent">
         <div class="kpi-label">Reclaimable Waste</div>
         <div class="kpi-value text-ok">${formatUsd(ov.estimatedMonthlySavingsUsd)}<span style="font-size:13px">/mo</span></div>
-        <div class="kpi-sub">${formatBytes(ov.totalReclaimableBytes)} reclaimable · ${formatUsd(ov.estimatedMonthlySavingsUsd * 12)}/yr</div>
+        <div class="kpi-sub">${formatBytes(ov.totalReclaimableBytes)} @ ${formatUsd(ov.storageCostPerGbMonthUsd)}/GB · ${formatUsd(ov.estimatedMonthlySavingsUsd * 12)}/yr</div>
       </div>
     `;
 
-    // Gather all recommendations across fleet
+    const visibleClusters = ov.clusters.filter(matchesClusterFilter);
+
+    // Gather all recommendations across currently loaded snapshots matching filter
     const allRecs = Object.values(state.snapshots)
+      .filter((s) => s && !isClusterLoading(s.summary) && matchesClusterFilter(s.summary))
       .flatMap((s) => s.recommendations.map((r) => ({ ...r, clusterName: s.summary.name })))
       .sort((a, b) => {
         const order = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
         return (order[a.severity] - order[b.severity]) || (b.reclaimableBytes - a.reclaimableBytes);
       });
 
+    const filterNote = state.clusterFilter.trim()
+      ? `Showing ${visibleClusters.length} of ${ov.clusterCount} clusters matching "${esc(state.clusterFilter)}"`
+      : `Click any ready cluster to inspect KRaft quorum, broker disk skew, AZ spread, and copyable remediation plans.`;
+
     els.workspace.innerHTML = `
       <div class="panel">
         <div class="panel-header">
           <div>
             <h2 class="panel-title">Cluster Health &amp; Waste Matrix</h2>
-            <div class="panel-sub">Click any cluster to inspect KRaft quorum, broker disk skew, AZ spread, and copyable remediation plans.</div>
+            <div class="panel-sub">${filterNote}</div>
           </div>
-          <span class="pill pill-neutral">Total Managed Storage: ${formatBytes(ov.totalStorageBytes)}</span>
+          <span class="pill pill-neutral">Loaded Storage: ${formatBytes(ov.totalStorageBytes)}</span>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
                 <th>Cluster</th>
-                <th>Health</th>
+                <th>Status</th>
                 <th>Quorum</th>
                 <th>URP / Offline</th>
                 <th>AZ Issues</th>
@@ -338,28 +574,51 @@
               </tr>
             </thead>
             <tbody>
-              ${ov.clusters
-                .map(
-                  (c) => `
-                <tr class="clickable-row" data-open-cluster="${esc(c.id)}">
-                  <td>
-                    <div style="font-weight:700">${esc(c.name)}</div>
-                    <div class="muted mono" style="font-size:11px">${esc(c.region)} · ${c.availabilityZones.join(", ")}</div>
-                  </td>
-                  <td>${healthPill(c.health)}</td>
-                  <td>${healthPill(c.quorumStatus === "HEALTHY" ? "HEALTHY" : c.quorumStatus === "DEGRADED" ? "DEGRADED" : "CRITICAL")}</td>
-                  <td class="mono ${c.underReplicatedPartitions > 0 || c.offlinePartitions > 0 ? "text-crit" : "text-ok"}">
-                    ${c.underReplicatedPartitions} / ${c.offlinePartitions}
-                  </td>
-                  <td class="mono ${c.azViolationCount > 0 ? "text-warn" : "text-ok"}">${c.azViolationCount}</td>
-                  <td class="mono ${c.maxBrokerDiskPct >= state.hotDiskPct ? "text-crit" : ""}">${c.maxBrokerDiskPct}%</td>
-                  <td class="mono">${c.unusedTopicCount}</td>
-                  <td class="mono">${formatBytes(c.totalStorageBytes)}</td>
-                  <td class="mono text-ok" style="font-weight:700">${formatUsd(c.estimatedMonthlySavingsUsd)}/mo</td>
-                </tr>
-              `
-                )
-                .join("")}
+              ${
+                visibleClusters.length
+                  ? visibleClusters
+                      .map((c) => {
+                        const loading = isClusterLoading(c);
+                        if (loading) {
+                          return `
+                            <tr class="clickable-row" data-open-cluster="${esc(c.id)}" style="opacity:0.75">
+                              <td>
+                                <div style="font-weight:700">${esc(c.name)}</div>
+                                <div class="muted mono" style="font-size:11px">${esc(c.region)} · ${esc(c.environment)}</div>
+                              </td>
+                              <td>${healthPill("LOADING")}</td>
+                              <td class="muted mono">—</td>
+                              <td class="muted mono">—</td>
+                              <td class="muted mono">—</td>
+                              <td class="muted mono">—</td>
+                              <td class="muted mono">—</td>
+                              <td class="muted mono">—</td>
+                              <td class="muted mono">—</td>
+                            </tr>
+                          `;
+                        }
+                        return `
+                          <tr class="clickable-row" data-open-cluster="${esc(c.id)}">
+                            <td>
+                              <div style="font-weight:700">${esc(c.name)}</div>
+                              <div class="muted mono" style="font-size:11px">${esc(c.region)} · ${c.availabilityZones.join(", ")}</div>
+                            </td>
+                            <td>${healthPill(c.health)}</td>
+                            <td>${quorumPill(c.quorumStatus, c.metadataMode)}</td>
+                            <td class="mono ${c.underReplicatedPartitions > 0 || c.offlinePartitions > 0 ? "text-crit" : "text-ok"}">
+                              ${c.underReplicatedPartitions} / ${c.offlinePartitions}
+                            </td>
+                            <td class="mono ${c.azViolationCount > 0 ? "text-warn" : "text-ok"}">${c.azViolationCount}</td>
+                            <td class="mono ${c.maxBrokerDiskPct >= state.hotDiskPct ? "text-crit" : ""}">${c.maxBrokerDiskPct}%</td>
+                            <td class="mono">${c.unusedTopicCount}</td>
+                            <td class="mono">${formatBytes(c.totalStorageBytes)}</td>
+                            <td class="mono text-ok" style="font-weight:700">${formatUsd(c.estimatedMonthlySavingsUsd)}/mo</td>
+                          </tr>
+                        `;
+                      })
+                      .join("")
+                  : `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">No clusters match "${esc(state.clusterFilter)}".</td></tr>`
+              }
             </tbody>
           </table>
         </div>
@@ -369,20 +628,21 @@
         <div class="panel-header">
           <div>
             <h2 class="panel-title">Priority Fleet Findings (${allRecs.length})</h2>
-            <div class="panel-sub">Highest-impact reliability risks and storage waste reductions across all clusters.</div>
+            <div class="panel-sub">Highest-impact reliability risks and storage waste reductions across ready clusters.</div>
           </div>
         </div>
-        <div class="rec-list">
-          ${allRecs.slice(0, 8).map((r) => renderRecCardHtml(r, true)).join("")}
-        </div>
+        ${
+          allRecs.length
+            ? `<div class="rec-list">${allRecs.slice(0, 8).map((r) => renderRecCardHtml(r, true)).join("")}</div>`
+            : `<div class="muted" style="padding:18px 0">${ov.loadingClusters > 0 ? "Findings will populate here as clusters finish loading…" : "No active risks or waste recommendations across displayed clusters."}</div>`
+        }
       </div>
     `;
 
     els.workspace.querySelectorAll("[data-open-cluster]").forEach((row) => {
       row.addEventListener("click", () => {
-        state.activeView = row.dataset.openCluster;
         state.activeTab = "quorum";
-        render();
+        selectCluster(row.dataset.openCluster);
       });
     });
 
@@ -395,16 +655,36 @@
     els.pageTitle.textContent = s.name;
     els.pageSubtitle.innerHTML = `<span class="mono">${esc(s.bootstrapServers)}</span> · ${esc(s.region)} · AZs: ${s.availabilityZones.map((z) => `<span class="mono">${esc(z)}</span>`).join(", ")}`;
 
-    const quorumTone = snap.quorum.status === "HEALTHY" ? "kpi-ok" : snap.quorum.status === "DEGRADED" ? "kpi-warn" : "kpi-crit";
+    const isZk = snap.quorum.mode === "ZOOKEEPER";
+    const quorumTone =
+      snap.quorum.status === "HEALTHY"
+        ? "kpi-ok"
+        : snap.quorum.status === "ZOOKEEPER_LEGACY"
+        ? "kpi-accent"
+        : snap.quorum.status === "DEGRADED"
+        ? "kpi-warn"
+        : "kpi-crit";
+    const quorumValueLabel =
+      snap.quorum.status === "ZOOKEEPER_LEGACY"
+        ? "ZK 3.9"
+        : snap.quorum.status;
+    const quorumSub = isZk
+      ? `Controller Broker-${snap.quorum.leaderId ?? "NONE"} · ${
+          (snap.quorum.zookeeperEnsemble || []).length
+            ? `${snap.quorum.zookeeperEnsemble.filter((n) => n.healthy).length}/${snap.quorum.zookeeperEnsemble.length} ZK nodes healthy`
+            : "AdminClient controller check"
+        }`
+      : `Leader #${snap.quorum.leaderId ?? "NONE"} · Epoch ${snap.quorum.leaderEpoch} · Max lag ${snap.quorum.maxVoterLag}`;
+
     const urpTone = s.underReplicatedPartitions > 0 || s.offlinePartitions > 0 ? "kpi-crit" : "kpi-ok";
     const azTone = s.azViolationCount > 0 ? "kpi-warn" : "kpi-ok";
     const diskTone = s.hotBrokerCount > 0 ? "kpi-warn" : "kpi-ok";
 
     els.kpiStrip.innerHTML = `
       <div class="kpi-card ${quorumTone}">
-        <div class="kpi-label">KRaft Quorum</div>
-        <div class="kpi-value ${quorumTone === "kpi-ok" ? "text-ok" : quorumTone === "kpi-warn" ? "text-warn" : "text-crit"}">${esc(snap.quorum.status)}</div>
-        <div class="kpi-sub">Leader #${snap.quorum.leaderId ?? "NONE"} · Epoch ${snap.quorum.leaderEpoch} · Max lag ${snap.quorum.maxVoterLag}</div>
+        <div class="kpi-label">${isZk ? "ZooKeeper Quorum" : "KRaft Quorum"}</div>
+        <div class="kpi-value ${quorumTone === "kpi-ok" ? "text-ok" : quorumTone === "kpi-accent" ? "text-accent" : quorumTone === "kpi-warn" ? "text-warn" : "text-crit"}">${esc(quorumValueLabel)}</div>
+        <div class="kpi-sub">${esc(quorumSub)}</div>
       </div>
       <div class="kpi-card ${urpTone}">
         <div class="kpi-label">URP / Offline</div>
@@ -437,16 +717,93 @@
   // Tab 1: Quorum & Health
   function renderQuorumTab(snap) {
     const q = snap.quorum;
+    const isZk = q.mode === "ZOOKEEPER";
     const urgentRecs = snap.recommendations.slice(0, 4);
+    const zkEnsemble = q.zookeeperEnsemble || [];
 
-    els.workspace.innerHTML = `
-      <div class="panel">
+    const quorumPanelBody = isZk
+      ? `
+        <div class="panel-header">
+          <div>
+            <h2 class="panel-title">ZooKeeper 3.9 Controller &amp; Ensemble Topology</h2>
+            <div class="panel-sub">Active Controller: <span class="mono">Broker-${q.leaderId ?? "NONE"}</span> · Ensemble Nodes Probed: <span class="mono">${zkEnsemble.length}</span> · Kafka 3.9 ZooKeeper mode</div>
+          </div>
+          ${quorumPill(q.status, q.mode)}
+        </div>
+
+        ${q.notes && q.notes.length ? `<div class="pill ${q.status === "NO_QUORUM" ? "pill-crit" : q.status === "DEGRADED" ? "pill-warn" : "pill-info"}" style="margin-bottom:12px;border-radius:8px;padding:7px 11px;white-space:normal">${esc(q.notes.join(" "))}</div>` : ""}
+
+        ${
+          zkEnsemble.length
+            ? `
+          <div class="drawer-section-title" style="margin-top:4px">ZooKeeper Ensemble Quorum (${zkEnsemble.filter((n) => n.healthy).length}/${zkEnsemble.length} healthy)</div>
+          <div class="quorum-grid">
+            ${zkEnsemble
+              .map((n) => {
+                const isLeader = n.mode === "LEADER" || n.mode === "STANDALONE";
+                const cardCls = isLeader ? "is-leader" : !n.healthy ? "is-unhealthy" : "";
+                return `
+                  <div class="quorum-node-card ${cardCls}">
+                    <div class="quorum-node-top">
+                      <span class="mono" style="font-weight:700">${esc(n.host)}:${n.port}</span>
+                      <span class="pill ${isLeader ? "pill-info" : n.healthy ? "pill-ok" : "pill-crit"}">${esc(n.mode)}</span>
+                    </div>
+                    <div class="quorum-kv"><span>ZXID</span><span class="mono">${esc(n.zxid || "n/a")}</span></div>
+                    <div class="quorum-kv"><span>Avg Latency</span><span class="mono">${n.avgLatencyMs != null ? n.avgLatencyMs + " ms" : "n/a"}</span></div>
+                    ${n.syncedFollowers != null ? `<div class="quorum-kv"><span>Synced Followers</span><span class="mono">${n.syncedFollowers}</span></div>` : ""}
+                    ${n.pendingSyncs != null ? `<div class="quorum-kv"><span>Pending Syncs</span><span class="mono ${n.pendingSyncs > 10 ? "text-warn" : "text-ok"}">${n.pendingSyncs}</span></div>` : ""}
+                    ${n.error ? `<div class="muted" style="font-size:11px;margin-top:6px">${esc(n.error)}</div>` : ""}
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>
+        `
+            : `
+          <div class="quorum-node-card" style="margin-top:8px">
+            <div style="font-weight:600;margin-bottom:4px">ZooKeeper Ensemble Probing Not Configured</div>
+            <div class="muted" style="font-size:12.5px">
+              URP, broker disk skew, AZ spread, and unused topic analysis work automatically via Kafka AdminClient on 3.9 ZooKeeper brokers.
+              Add <span class="mono">zookeeperConnect: zk-1:2181,zk-2:2181,zk-3:2181</span> to <span class="mono">clusters.yaml</span> to also inspect live ZooKeeper leader/follower quorum health via read-only <span class="mono">mntr</span> probes.
+            </div>
+          </div>
+        `
+        }
+
+        <div class="drawer-section-title">ZooKeeper-Elected Broker Controller &amp; Brokers</div>
+        <div class="observer-strip">
+          ${q.voters
+            .map(
+              (v) => `
+            <div class="observer-chip" style="border-color:rgba(56,189,248,0.5)">
+              <span class="status-dot dot-ok"></span>
+              <span class="mono" style="font-weight:700">Broker-${v.replicaId}</span>
+              <span class="pill pill-info">CONTROLLER</span>
+              <span class="muted">${esc(v.rack || "")}</span>
+            </div>
+          `
+            )
+            .join("")}
+          ${q.observers
+            .map(
+              (o) => `
+            <div class="observer-chip">
+              <span class="status-dot dot-ok"></span>
+              <span class="mono" style="font-weight:600">Broker-${o.replicaId}</span>
+              <span class="muted">${esc(o.rack || "")}</span>
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+      `
+      : `
         <div class="panel-header">
           <div>
             <h2 class="panel-title">KRaft Metadata Quorum Topology (${esc(q.mode)})</h2>
             <div class="panel-sub">High Watermark: <span class="mono">${q.highWatermark.toLocaleString()}</span> · Leader Epoch: <span class="mono">${q.leaderEpoch}</span> · Voters: <span class="mono">${q.voters.length}</span> · Observers: <span class="mono">${q.observers.length}</span></div>
           </div>
-          ${healthPill(q.status === "HEALTHY" ? "HEALTHY" : q.status === "DEGRADED" ? "DEGRADED" : "CRITICAL")}
+          ${quorumPill(q.status, q.mode)}
         </div>
 
         ${q.notes && q.notes.length ? `<div class="pill pill-warn" style="margin-bottom:12px;border-radius:8px;padding:7px 11px;white-space:normal">⚠ ${esc(q.notes.join(" "))}</div>` : ""}
@@ -494,6 +851,11 @@
         `
             : ""
         }
+      `;
+
+    els.workspace.innerHTML = `
+      <div class="panel">
+        ${quorumPanelBody}
       </div>
 
       <div class="grid-2">
@@ -1109,6 +1471,14 @@
     render();
   });
 
+  els.clusterFilterInput.addEventListener("input", (e) => {
+    state.clusterFilter = e.target.value;
+    renderSidebar();
+    if (state.activeView === "fleet") {
+      renderFleetView();
+    }
+  });
+
   els.clusterTabs.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => {
       state.activeTab = tab.dataset.tab;
@@ -1121,8 +1491,7 @@
     if (!isNaN(val) && val > 0) {
       state.costRate = val;
       if (state.mode === "DEMO") {
-        rebuildDemoState();
-        render();
+        rebuildDemoImmediate();
       }
     }
   });
@@ -1131,14 +1500,22 @@
     state.hotDiskPct = Number(els.inputHotPct.value);
     els.labelHotPct.textContent = state.hotDiskPct;
     if (state.mode === "DEMO") {
-      rebuildDemoState();
-      render();
+      rebuildDemoImmediate();
     }
   });
 
   els.btnRefresh.addEventListener("click", async () => {
-    await initData(true);
-    showToast("Telemetry refreshed");
+    if (state.mode === "LIVE") {
+      if (state.activeView === "fleet") {
+        await fetchOverviewFromBackend(true);
+      } else {
+        await fetchClusterDetailFromBackend(state.activeView, true);
+        await fetchOverviewFromBackend(false);
+      }
+    } else {
+      startDemoProgressiveLoad();
+    }
+    showToast("Refresh started in background");
   });
 
   els.btnExportReport.addEventListener("click", () => {

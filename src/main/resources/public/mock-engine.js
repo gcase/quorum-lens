@@ -453,7 +453,246 @@
       topics: devTopics
     };
 
-    return [prodOrders, prodPayments, stagingAnalytics, devSandbox];
+    // 5. Prod US-West Billing
+    const prodBillingTopics = [
+      {
+        name: "billing.invoices.generated",
+        minInSyncReplicas: 2,
+        retentionMs: 30 * DAY_MS,
+        retentionBytes: -1,
+        cleanupPolicy: "delete",
+        compressionType: "zstd",
+        partitions: Array.from({ length: 6 }, (_, p) => {
+          const r0 = (p % 3) + 1, r1 = ((p + 1) % 3) + 1, r2 = ((p + 2) % 3) + 1;
+          return { partition: p, leaderId: r0, replicas: [r0, r1, r2], isr: [r0, r1, r2], earliestOffset: 100_000, latestOffset: 14_200_000 };
+        }),
+        consumerGroups: [{ groupId: "invoice-pdf-renderer", state: "STABLE", memberCount: 6, totalLag: 8 }]
+      },
+      {
+        name: "billing.legacy.exports.2024",
+        minInSyncReplicas: 2,
+        retentionMs: 120 * DAY_MS,
+        retentionBytes: -1,
+        cleanupPolicy: "delete",
+        compressionType: "uncompressed",
+        partitions: Array.from({ length: 6 }, (_, p) => ({
+          partition: p, leaderId: 1, replicas: [1, 2, 3], isr: [1, 2, 3], earliestOffset: 0, latestOffset: 52_000_000
+        })),
+        consumerGroups: []
+      }
+    ];
+    const prodBilling = {
+      clusterId: "prod-us-west-billing",
+      clusterName: "Prod US-West Billing (3.9 ZK)",
+      environment: "PROD",
+      region: "us-west-2",
+      bootstrapServers: "b-1.billing.kafka.internal:9096,b-2.billing.kafka.internal:9096",
+      fetchedAt: nowIso,
+      defaultBrokerDiskCapacityBytes: 1500 * GB,
+      controllerId: 1,
+      brokers: buildBrokersFromTopics(
+        { 1: "us-west-2a", 2: "us-west-2b", 3: "us-west-2c" },
+        1500 * GB,
+        prodBillingTopics,
+        { "billing.invoices.generated": 28 * GB, "billing.legacy.exports.2024": 74 * GB }
+      ),
+      quorum: {
+        status: "HEALTHY",
+        mode: "ZOOKEEPER",
+        leaderId: 1,
+        leaderEpoch: 0,
+        highWatermark: 0,
+        voters: [
+          { replicaId: 1, role: "CONTROLLER", rack: "us-west-2a", logEndOffset: 0, lag: 0, lastFetchAgoMs: null, lastCaughtUpAgoMs: null, healthy: true }
+        ],
+        observers: [
+          { replicaId: 2, role: "BROKER", rack: "us-west-2b", logEndOffset: 0, lag: 0, lastFetchAgoMs: null, lastCaughtUpAgoMs: null, healthy: true },
+          { replicaId: 3, role: "BROKER", rack: "us-west-2c", logEndOffset: 0, lag: 0, lastFetchAgoMs: null, lastCaughtUpAgoMs: null, healthy: true }
+        ],
+        maxVoterLag: 0,
+        notes: ["Kafka 3.9 ZooKeeper mode — ensemble quorum healthy (3/3 nodes, active controller: Broker-1)."],
+        zookeeperEnsemble: [
+          { host: "zk-1.billing.internal", port: 2181, mode: "LEADER", zxid: "0x1200048a2c", avgLatencyMs: 1, syncedFollowers: 2, pendingSyncs: 0, healthy: true },
+          { host: "zk-2.billing.internal", port: 2181, mode: "FOLLOWER", zxid: "0x1200048a2c", avgLatencyMs: 2, syncedFollowers: null, pendingSyncs: null, healthy: true },
+          { host: "zk-3.billing.internal", port: 2181, mode: "FOLLOWER", zxid: "0x1200048a2c", avgLatencyMs: 2, syncedFollowers: null, pendingSyncs: null, healthy: true }
+        ]
+      },
+      topics: prodBillingTopics
+    };
+
+    // 6. Prod AP-SE Search
+    const prodSearchTopics = [
+      {
+        name: "search.catalog.updates",
+        minInSyncReplicas: 2,
+        retentionMs: 7 * DAY_MS,
+        retentionBytes: -1,
+        cleanupPolicy: "delete",
+        compressionType: "lz4",
+        partitions: Array.from({ length: 6 }, (_, p) => {
+          const r0 = (p % 3) + 1, r1 = ((p + 1) % 3) + 1, r2 = ((p + 2) % 3) + 1;
+          return { partition: p, leaderId: r0, replicas: [r0, r1, r2], isr: [r0, r1, r2], earliestOffset: 200_000, latestOffset: 31_000_000 };
+        }),
+        consumerGroups: [{ groupId: "opensearch-indexer", state: "STABLE", memberCount: 6, totalLag: 320 }]
+      },
+      {
+        name: "search.suggestions.v1",
+        minInSyncReplicas: 2,
+        retentionMs: 14 * DAY_MS,
+        retentionBytes: -1,
+        cleanupPolicy: "delete",
+        compressionType: "lz4",
+        partitions: Array.from({ length: 4 }, (_, p) => ({
+          partition: p, leaderId: 1, replicas: [1, 2], isr: [1, 2], earliestOffset: 0, latestOffset: 9_500_000
+        })),
+        consumerGroups: [{ groupId: "autocomplete-builder", state: "STABLE", memberCount: 4, totalLag: 0 }]
+      }
+    ];
+    const prodSearch = {
+      clusterId: "prod-ap-southeast-search",
+      clusterName: "Prod AP-SE Search",
+      environment: "PROD",
+      region: "ap-southeast-1",
+      bootstrapServers: "b-1.search.ap.kafka.internal:9096,b-2.search.ap.kafka.internal:9096",
+      fetchedAt: nowIso,
+      defaultBrokerDiskCapacityBytes: 1200 * GB,
+      controllerId: 501,
+      brokers: buildBrokersFromTopics(
+        { 1: "ap-southeast-1a", 2: "ap-southeast-1b", 3: "ap-southeast-1c" },
+        1200 * GB,
+        prodSearchTopics,
+        { "search.catalog.updates": 42 * GB, "search.suggestions.v1": 19 * GB }
+      ),
+      quorum: {
+        status: "HEALTHY", mode: "KRAFT", leaderId: 501, leaderEpoch: 9, highWatermark: 5_002_440,
+        voters: [
+          { replicaId: 501, role: "LEADER", rack: "ap-southeast-1a", logEndOffset: 5_002_440, lag: 0, lastFetchAgoMs: 0, lastCaughtUpAgoMs: 0, healthy: true },
+          { replicaId: 502, role: "VOTER", rack: "ap-southeast-1b", logEndOffset: 5_002_439, lag: 1, lastFetchAgoMs: 110, lastCaughtUpAgoMs: 140, healthy: true },
+          { replicaId: 503, role: "VOTER", rack: "ap-southeast-1c", logEndOffset: 5_002_437, lag: 3, lastFetchAgoMs: 120, lastCaughtUpAgoMs: 165, healthy: true }
+        ],
+        observers: [], maxVoterLag: 3, notes: []
+      },
+      topics: prodSearchTopics
+    };
+
+    // 7. Staging Notifications
+    const stagingNotifyTopics = [
+      {
+        name: "notifications.email.dispatch",
+        minInSyncReplicas: 2,
+        retentionMs: 7 * DAY_MS,
+        retentionBytes: -1,
+        cleanupPolicy: "delete",
+        compressionType: "lz4",
+        partitions: Array.from({ length: 6 }, (_, p) => {
+          const r0 = (p % 3) + 1, r1 = ((p + 1) % 3) + 1, r2 = ((p + 2) % 3) + 1;
+          return { partition: p, leaderId: r0, replicas: [r0, r1, r2], isr: [r0, r1, r2], earliestOffset: 10_000, latestOffset: 1_800_000 };
+        }),
+        consumerGroups: [{ groupId: "ses-mailer-stg", state: "STABLE", memberCount: 3, totalLag: 0 }]
+      },
+      {
+        name: "notifications.sms.retry.old",
+        minInSyncReplicas: 1,
+        retentionMs: 60 * DAY_MS,
+        retentionBytes: -1,
+        cleanupPolicy: "delete",
+        compressionType: "producer",
+        partitions: Array.from({ length: 3 }, (_, p) => ({
+          partition: p, leaderId: 1, replicas: [1, 2, 3], isr: [1, 2, 3], earliestOffset: 0, latestOffset: 6_400_000
+        })),
+        consumerGroups: [{ groupId: "twilio-relay-v1", state: "DEAD", memberCount: 0, totalLag: 120_000 }]
+      }
+    ];
+    const stagingNotifications = {
+      clusterId: "staging-notifications",
+      clusterName: "Staging Notifications (3.9 ZK)",
+      environment: "STAGING",
+      region: "us-east-1",
+      bootstrapServers: "b-1.notify.stg.kafka.internal:9094,b-2.notify.stg.kafka.internal:9094",
+      fetchedAt: nowIso,
+      defaultBrokerDiskCapacityBytes: 400 * GB,
+      controllerId: 1,
+      brokers: buildBrokersFromTopics(
+        { 1: "us-east-1a", 2: "us-east-1b", 3: "us-east-1c" },
+        400 * GB,
+        stagingNotifyTopics,
+        { "notifications.email.dispatch": 8 * GB, "notifications.sms.retry.old": 15 * GB }
+      ),
+      quorum: {
+        status: "ZOOKEEPER_LEGACY",
+        mode: "ZOOKEEPER",
+        leaderId: 1,
+        leaderEpoch: 0,
+        highWatermark: 0,
+        voters: [
+          { replicaId: 1, role: "CONTROLLER", rack: "us-east-1a", logEndOffset: 0, lag: 0, lastFetchAgoMs: null, lastCaughtUpAgoMs: null, healthy: true }
+        ],
+        observers: [
+          { replicaId: 2, role: "BROKER", rack: "us-east-1b", logEndOffset: 0, lag: 0, lastFetchAgoMs: null, lastCaughtUpAgoMs: null, healthy: true },
+          { replicaId: 3, role: "BROKER", rack: "us-east-1c", logEndOffset: 0, lag: 0, lastFetchAgoMs: null, lastCaughtUpAgoMs: null, healthy: true }
+        ],
+        maxVoterLag: 0,
+        notes: [
+          "Kafka 3.9 ZooKeeper mode (active broker controller: Broker-1).",
+          "Configure optional 'zookeeperConnect' in clusters.yaml to enable live ZooKeeper ensemble quorum metrics."
+        ],
+        zookeeperEnsemble: []
+      },
+      topics: stagingNotifyTopics
+    };
+
+    // 8. Dev ML Pipelines
+    const devMlTopics = [
+      {
+        name: "ml.embeddings.training.v2",
+        minInSyncReplicas: 1,
+        retentionMs: 90 * DAY_MS,
+        retentionBytes: -1,
+        cleanupPolicy: "delete",
+        compressionType: "uncompressed",
+        partitions: Array.from({ length: 6 }, (_, p) => ({
+          partition: p, leaderId: 1, replicas: [1, 2], isr: [1, 2], earliestOffset: 0, latestOffset: 28_000_000
+        })),
+        consumerGroups: []
+      }
+    ];
+    const devMlPipelines = {
+      clusterId: "dev-ml-pipelines",
+      clusterName: "Dev ML Pipelines",
+      environment: "DEV",
+      region: "us-west-2",
+      bootstrapServers: "b-1.ml.dev.kafka.internal:9092,b-2.ml.dev.kafka.internal:9092",
+      fetchedAt: nowIso,
+      defaultBrokerDiskCapacityBytes: 300 * GB,
+      controllerId: 1,
+      brokers: buildBrokersFromTopics(
+        { 1: "us-west-2a", 2: "us-west-2b", 3: "us-west-2c" },
+        300 * GB,
+        devMlTopics,
+        { "ml.embeddings.training.v2": 26 * GB }
+      ),
+      quorum: {
+        status: "HEALTHY", mode: "KRAFT", leaderId: 1, leaderEpoch: 2, highWatermark: 220_510,
+        voters: [
+          { replicaId: 1, role: "LEADER", rack: "us-west-2a", logEndOffset: 220_510, lag: 0, lastFetchAgoMs: 0, lastCaughtUpAgoMs: 0, healthy: true },
+          { replicaId: 2, role: "VOTER", rack: "us-west-2b", logEndOffset: 220_510, lag: 0, lastFetchAgoMs: 70, lastCaughtUpAgoMs: 85, healthy: true },
+          { replicaId: 3, role: "VOTER", rack: "us-west-2c", logEndOffset: 220_510, lag: 0, lastFetchAgoMs: 75, lastCaughtUpAgoMs: 90, healthy: true }
+        ],
+        observers: [], maxVoterLag: 0, notes: []
+      },
+      topics: devMlTopics
+    };
+
+    return [
+      prodOrders,
+      prodPayments,
+      prodBilling,
+      prodSearch,
+      stagingAnalytics,
+      stagingNotifications,
+      devSandbox,
+      devMlPipelines
+    ];
   }
 
   function planAzSpread(topic, brokers) {
@@ -555,7 +794,7 @@
   }
 
   function analyzeCluster(raw, cfg) {
-    const costPerGb = cfg.storageCostPerGbMonthUsd ?? 0.12;
+    const costPerGb = cfg.storageCostPerGbMonthUsd ?? 0.05;
     const hotPct = cfg.brokerHotUsageThresholdPct ?? 75.0;
     const skewRatioThreshold = cfg.brokerDiskSkewRatioThreshold ?? 1.25;
     const estCost = (bytes) => round2((bytes / GB) * costPerGb);
@@ -1067,6 +1306,7 @@
         bootstrapServers: raw.bootstrapServers,
         health,
         quorumStatus: raw.quorum.status,
+        metadataMode: raw.quorum.mode || "KRAFT",
         brokerCount: brokers.length,
         availabilityZones: allAzs,
         topicCount: topics.length,
@@ -1081,13 +1321,80 @@
         reclaimableBytes,
         estimatedMonthlySavingsUsd,
         recommendationCount: recs.length,
-        fetchedAt: raw.fetchedAt
+        fetchedAt: raw.fetchedAt,
+        loadState: "READY",
+        refreshing: false
       },
       quorum: raw.quorum,
       brokers,
       topics,
       recommendations: recs,
       diskStats
+    };
+  }
+
+  function makeLoadingSnapshot(raw) {
+    return {
+      summary: {
+        id: raw.clusterId,
+        name: raw.clusterName,
+        environment: raw.environment,
+        region: raw.region,
+        bootstrapServers: raw.bootstrapServers,
+        health: "LOADING",
+        quorumStatus: "UNKNOWN",
+        metadataMode: raw.quorum?.mode || "KRAFT",
+        brokerCount: 0,
+        availabilityZones: [],
+        topicCount: 0,
+        partitionCount: 0,
+        underReplicatedPartitions: 0,
+        offlinePartitions: 0,
+        azViolationCount: 0,
+        hotBrokerCount: 0,
+        unusedTopicCount: 0,
+        maxBrokerDiskPct: 0,
+        totalStorageBytes: 0,
+        reclaimableBytes: 0,
+        estimatedMonthlySavingsUsd: 0,
+        recommendationCount: 0,
+        fetchedAt: new Date().toISOString(),
+        loadState: "LOADING",
+        refreshing: true
+      },
+      quorum: { status: "UNKNOWN", mode: "LOADING", leaderId: null, leaderEpoch: 0, highWatermark: 0, voters: [], observers: [], maxVoterLag: 0, notes: ["Inspecting cluster telemetry…"] },
+      brokers: [],
+      topics: [],
+      recommendations: [],
+      diskStats: { totalUsedBytes: 0, totalCapacityBytes: 0, avgUsagePct: 0, maxUsagePct: 0, minUsagePct: 0, skewRatioMaxToMean: 1, hotBrokers: [] }
+    };
+  }
+
+  function assembleOverview(summaries, cfg = {}) {
+    const ready = summaries.filter((s) => s.loadState !== "LOADING");
+    const loadingCount = summaries.filter((s) => s.loadState === "LOADING").length;
+    return {
+      generatedAt: new Date().toISOString(),
+      clusterCount: summaries.length,
+      readyClusters: ready.length,
+      loadingClusters: loadingCount,
+      maxConcurrentInspections: cfg.maxConcurrentInspections ?? 5,
+      healthyClusters: ready.filter((s) => s.health === "HEALTHY").length,
+      degradedClusters: ready.filter((s) => s.health === "DEGRADED").length,
+      criticalClusters: ready.filter((s) => s.health === "CRITICAL" || s.health === "UNREACHABLE").length,
+      totalBrokers: ready.reduce((a, s) => a + s.brokerCount, 0),
+      totalTopics: ready.reduce((a, s) => a + s.topicCount, 0),
+      totalPartitions: ready.reduce((a, s) => a + s.partitionCount, 0),
+      totalUnderReplicatedPartitions: ready.reduce((a, s) => a + s.underReplicatedPartitions, 0),
+      totalOfflinePartitions: ready.reduce((a, s) => a + s.offlinePartitions, 0),
+      totalAzViolations: ready.reduce((a, s) => a + s.azViolationCount, 0),
+      totalHotBrokers: ready.reduce((a, s) => a + s.hotBrokerCount, 0),
+      totalUnusedTopics: ready.reduce((a, s) => a + s.unusedTopicCount, 0),
+      totalStorageBytes: ready.reduce((a, s) => a + s.totalStorageBytes, 0),
+      totalReclaimableBytes: ready.reduce((a, s) => a + s.reclaimableBytes, 0),
+      estimatedMonthlySavingsUsd: round2(ready.reduce((a, s) => a + s.estimatedMonthlySavingsUsd, 0)),
+      storageCostPerGbMonthUsd: cfg.storageCostPerGbMonthUsd ?? 0.05,
+      clusters: summaries
     };
   }
 
@@ -1102,32 +1409,62 @@
       summaries.push(snap.summary);
     });
 
-    const overview = {
-      generatedAt: new Date().toISOString(),
-      clusterCount: summaries.length,
-      healthyClusters: summaries.filter((s) => s.health === "HEALTHY").length,
-      degradedClusters: summaries.filter((s) => s.health === "DEGRADED").length,
-      criticalClusters: summaries.filter((s) => s.health === "CRITICAL" || s.health === "UNREACHABLE").length,
-      totalBrokers: summaries.reduce((a, s) => a + s.brokerCount, 0),
-      totalTopics: summaries.reduce((a, s) => a + s.topicCount, 0),
-      totalPartitions: summaries.reduce((a, s) => a + s.partitionCount, 0),
-      totalUnderReplicatedPartitions: summaries.reduce((a, s) => a + s.underReplicatedPartitions, 0),
-      totalOfflinePartitions: summaries.reduce((a, s) => a + s.offlinePartitions, 0),
-      totalAzViolations: summaries.reduce((a, s) => a + s.azViolationCount, 0),
-      totalHotBrokers: summaries.reduce((a, s) => a + s.hotBrokerCount, 0),
-      totalUnusedTopics: summaries.reduce((a, s) => a + s.unusedTopicCount, 0),
-      totalStorageBytes: summaries.reduce((a, s) => a + s.totalStorageBytes, 0),
-      totalReclaimableBytes: summaries.reduce((a, s) => a + s.reclaimableBytes, 0),
-      estimatedMonthlySavingsUsd: round2(summaries.reduce((a, s) => a + s.estimatedMonthlySavingsUsd, 0)),
-      storageCostPerGbMonthUsd: cfg.storageCostPerGbMonthUsd ?? 0.12,
-      clusters: summaries
+    return { overview: assembleOverview(summaries, cfg), snapshots };
+  }
+
+  /**
+   * Simulates bounded parallel loading (default 5 concurrent workers) in Standalone Demo mode,
+   * invoking onUpdate({ overview, snapshots }) immediately with LOADING placeholders and then
+   * incrementally as each cluster completes. Returns a cancel() function.
+   */
+  function startProgressiveDemoLoad(cfg = {}, onUpdate) {
+    const rawList = rawDemoClusters();
+    const maxConcurrent = cfg.maxConcurrentInspections ?? 5;
+    const delays = [280, 520, 760, 1020, 1280, 480, 390, 710];
+    const snapshots = {};
+    const timers = [];
+    let cancelled = false;
+
+    rawList.forEach((raw) => {
+      snapshots[raw.clusterId] = makeLoadingSnapshot(raw);
+    });
+
+    const emit = () => {
+      if (cancelled) return;
+      const summaries = rawList.map((r) => snapshots[r.clusterId].summary);
+      onUpdate({ overview: assembleOverview(summaries, cfg), snapshots: { ...snapshots } });
     };
 
-    return { overview, snapshots };
+    emit();
+
+    let nextIdx = 0;
+    const launchNext = () => {
+      if (cancelled || nextIdx >= rawList.length) return;
+      const idx = nextIdx++;
+      const raw = rawList[idx];
+      const delayMs = delays[idx % delays.length];
+      const t = setTimeout(() => {
+        if (cancelled) return;
+        snapshots[raw.clusterId] = analyzeCluster(raw, cfg);
+        emit();
+        launchNext();
+      }, delayMs);
+      timers.push(t);
+    };
+
+    for (let w = 0; w < Math.min(maxConcurrent, rawList.length); w++) {
+      launchNext();
+    }
+
+    return () => {
+      cancelled = true;
+      timers.forEach((t) => clearTimeout(t));
+    };
   }
 
   global.QuorumLensMock = {
     buildDemoState,
+    startProgressiveDemoLoad,
     planAzSpread,
     planDiskRebalance,
     formatBytes

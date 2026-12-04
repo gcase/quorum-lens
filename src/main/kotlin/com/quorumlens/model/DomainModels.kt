@@ -4,7 +4,9 @@ import java.time.Instant
 
 enum class Environment { PROD, STAGING, DEV }
 
-enum class HealthStatus { HEALTHY, DEGRADED, CRITICAL, UNREACHABLE }
+enum class HealthStatus { HEALTHY, DEGRADED, CRITICAL, UNREACHABLE, LOADING }
+
+enum class ClusterLoadState { LOADING, READY, UNREACHABLE }
 
 enum class QuorumStatus { HEALTHY, DEGRADED, NO_QUORUM, ZOOKEEPER_LEGACY, UNKNOWN }
 
@@ -27,6 +29,9 @@ enum class Severity { CRITICAL, HIGH, MEDIUM, LOW }
 data class FleetOverview(
     val generatedAt: Instant,
     val clusterCount: Int,
+    val readyClusters: Int,
+    val loadingClusters: Int,
+    val maxConcurrentInspections: Int,
     val healthyClusters: Int,
     val degradedClusters: Int,
     val criticalClusters: Int,
@@ -53,6 +58,7 @@ data class ClusterSummary(
     val bootstrapServers: String,
     val health: HealthStatus,
     val quorumStatus: QuorumStatus,
+    val metadataMode: String = "KRAFT",
     val brokerCount: Int,
     val availabilityZones: List<String>,
     val topicCount: Int,
@@ -68,6 +74,8 @@ data class ClusterSummary(
     val estimatedMonthlySavingsUsd: Double,
     val recommendationCount: Int,
     val fetchedAt: Instant,
+    val loadState: ClusterLoadState = ClusterLoadState.READY,
+    val refreshing: Boolean = false,
     val error: String? = null
 )
 
@@ -80,6 +88,18 @@ data class ClusterSnapshot(
     val diskStats: ClusterDiskStats
 )
 
+data class ZooKeeperNodeStatus(
+    val host: String,
+    val port: Int,
+    val mode: String, // "LEADER", "FOLLOWER", "OBSERVER", "STANDALONE", "UNREACHABLE"
+    val zxid: String? = null,
+    val avgLatencyMs: Long? = null,
+    val syncedFollowers: Int? = null,
+    val pendingSyncs: Long? = null,
+    val healthy: Boolean,
+    val error: String? = null
+)
+
 data class QuorumState(
     val status: QuorumStatus,
     val mode: String, // "KRAFT" or "ZOOKEEPER"
@@ -89,7 +109,8 @@ data class QuorumState(
     val voters: List<QuorumNode>,
     val observers: List<QuorumNode>,
     val maxVoterLag: Long,
-    val notes: List<String> = emptyList()
+    val notes: List<String> = emptyList(),
+    val zookeeperEnsemble: List<ZooKeeperNodeStatus> = emptyList()
 )
 
 data class QuorumNode(

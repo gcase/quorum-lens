@@ -11,6 +11,7 @@ import com.quorumlens.model.RawLogDir
 import com.quorumlens.model.RawPartition
 import com.quorumlens.model.RawTopic
 import com.quorumlens.model.TopicPartitionKey
+import com.quorumlens.model.ZooKeeperNodeStatus
 import java.time.Instant
 
 /**
@@ -22,19 +23,37 @@ object DemoClusters {
     private const val GB = 1024L * MB
     private const val DAY_MS = 86_400_000L
 
-    fun allInspectors(): List<ClusterInspector> = listOf(
-        StaticDemoInspector("prod-us-east-orders", "Prod US-East Orders") { prodOrders() },
-        StaticDemoInspector("prod-eu-west-payments", "Prod EU-West Payments") { prodPayments() },
-        StaticDemoInspector("staging-analytics", "Staging Analytics") { stagingAnalytics() },
-        StaticDemoInspector("dev-sandbox", "Dev Sandbox") { devSandbox() }
-    )
+    fun allInspectors(simulateLatency: Boolean = false): List<ClusterInspector> {
+        fun delay(ms: Long) = if (simulateLatency) ms else 0L
+        return listOf(
+            StaticDemoInspector("prod-us-east-orders", "Prod US-East Orders", Environment.PROD, "us-east-1", "b-1.orders.kafka.internal:9096,b-2.orders.kafka.internal:9096", delay(350)) { prodOrders() },
+            StaticDemoInspector("prod-eu-west-payments", "Prod EU-West Payments", Environment.PROD, "eu-west-1", "b-1.payments.eu.kafka.internal:9096,b-2.payments.eu.kafka.internal:9096", delay(650)) { prodPayments() },
+            StaticDemoInspector("prod-us-west-billing", "Prod US-West Billing (3.9 ZK)", Environment.PROD, "us-west-2", "b-1.billing.kafka.internal:9096,b-2.billing.kafka.internal:9096", delay(950)) { prodBilling() },
+            StaticDemoInspector("prod-ap-southeast-search", "Prod AP-SE Search", Environment.PROD, "ap-southeast-1", "b-1.search.ap.kafka.internal:9096,b-2.search.ap.kafka.internal:9096", delay(1250)) { prodSearch() },
+            StaticDemoInspector("staging-analytics", "Staging Analytics", Environment.STAGING, "us-west-2", "b-1.analytics.stg.kafka.internal:9094,b-2.analytics.stg.kafka.internal:9094", delay(1500)) { stagingAnalytics() },
+            StaticDemoInspector("staging-notifications", "Staging Notifications (3.9 ZK)", Environment.STAGING, "us-east-1", "b-1.notify.stg.kafka.internal:9094,b-2.notify.stg.kafka.internal:9094", delay(600)) { stagingNotifications() },
+            StaticDemoInspector("dev-sandbox", "Dev Sandbox", Environment.DEV, "us-east-1", "localhost:19092,localhost:29092,localhost:39092", delay(500)) { devSandbox() },
+            StaticDemoInspector("dev-ml-pipelines", "Dev ML Pipelines", Environment.DEV, "us-west-2", "b-1.ml.dev.kafka.internal:9092,b-2.ml.dev.kafka.internal:9092", delay(850)) { devMlPipelines() }
+        )
+    }
 
     private class StaticDemoInspector(
         override val clusterId: String,
         override val clusterName: String,
+        override val environment: Environment,
+        override val region: String,
+        override val bootstrapServers: String,
+        private val simulatedDelayMs: Long,
         private val supplier: () -> RawClusterTelemetry
     ) : ClusterInspector {
-        override fun inspect(): RawClusterTelemetry = supplier()
+        override fun inspect(): RawClusterTelemetry {
+            if (simulatedDelayMs > 0L) {
+                try { Thread.sleep(simulatedDelayMs) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+            }
+            return supplier()
+        }
     }
 
     private fun prodOrders(): RawClusterTelemetry {
@@ -502,6 +521,248 @@ object DemoClusters {
             controllerId = 1,
             brokers = brokers,
             quorum = quorum,
+            topics = topics
+        )
+    }
+
+    private fun prodBilling(): RawClusterTelemetry {
+        val now = Instant.now()
+        val capacity = 1500L * GB
+        val brokerRacks = mapOf(1 to "us-west-2a", 2 to "us-west-2b", 3 to "us-west-2c")
+        val topics = listOf(
+            RawTopic(
+                name = "billing.invoices.generated",
+                minInSyncReplicas = 2,
+                retentionMs = 30 * DAY_MS,
+                retentionBytes = -1L,
+                cleanupPolicy = "delete",
+                compressionType = "zstd",
+                partitions = (0 until 6).map { p ->
+                    val r0 = (p % 3) + 1; val r1 = ((p + 1) % 3) + 1; val r2 = ((p + 2) % 3) + 1
+                    RawPartition(p, r0, listOf(r0, r1, r2), listOf(r0, r1, r2), 100_000L, 14_200_000L)
+                },
+                consumerGroups = listOf(ConsumerGroupSummary("invoice-pdf-renderer", "STABLE", 6, 8))
+            ),
+            RawTopic(
+                name = "billing.legacy.exports.2024",
+                minInSyncReplicas = 2,
+                retentionMs = 120 * DAY_MS,
+                retentionBytes = -1L,
+                cleanupPolicy = "delete",
+                compressionType = "uncompressed",
+                partitions = (0 until 6).map { p ->
+                    RawPartition(p, 1, listOf(1, 2, 3), listOf(1, 2, 3), 0L, 52_000_000L)
+                },
+                consumerGroups = emptyList()
+            )
+        )
+        val brokers = buildBrokersFromTopics(brokerRacks, capacity, topics, mapOf(
+            "billing.invoices.generated" to 28L * GB,
+            "billing.legacy.exports.2024" to 74L * GB
+        ))
+        return RawClusterTelemetry(
+            clusterId = "prod-us-west-billing",
+            clusterName = "Prod US-West Billing (3.9 ZK)",
+            environment = Environment.PROD,
+            region = "us-west-2",
+            bootstrapServers = "b-1.billing.kafka.internal:9096,b-2.billing.kafka.internal:9096",
+            fetchedAt = now,
+            defaultBrokerDiskCapacityBytes = capacity,
+            controllerId = 1,
+            brokers = brokers,
+            quorum = QuorumState(
+                status = QuorumStatus.HEALTHY,
+                mode = "ZOOKEEPER",
+                leaderId = 1,
+                leaderEpoch = 0L,
+                highWatermark = 0L,
+                voters = listOf(
+                    QuorumNode(1, "CONTROLLER", "us-west-2a", 0L, 0L, null, null, true)
+                ),
+                observers = listOf(
+                    QuorumNode(2, "BROKER", "us-west-2b", 0L, 0L, null, null, true),
+                    QuorumNode(3, "BROKER", "us-west-2c", 0L, 0L, null, null, true)
+                ),
+                maxVoterLag = 0L,
+                notes = listOf("Kafka 3.9 ZooKeeper mode — ensemble quorum healthy (3/3 nodes, active controller: Broker-1)."),
+                zookeeperEnsemble = listOf(
+                    ZooKeeperNodeStatus("zk-1.billing.internal", 2181, "LEADER", "0x1200048a2c", 1L, 2, 0L, true),
+                    ZooKeeperNodeStatus("zk-2.billing.internal", 2181, "FOLLOWER", "0x1200048a2c", 2L, null, null, true),
+                    ZooKeeperNodeStatus("zk-3.billing.internal", 2181, "FOLLOWER", "0x1200048a2c", 2L, null, null, true)
+                )
+            ),
+            topics = topics
+        )
+    }
+
+    private fun prodSearch(): RawClusterTelemetry {
+        val now = Instant.now()
+        val capacity = 1200L * GB
+        val brokerRacks = mapOf(1 to "ap-southeast-1a", 2 to "ap-southeast-1b", 3 to "ap-southeast-1c")
+        val topics = listOf(
+            RawTopic(
+                name = "search.catalog.updates",
+                minInSyncReplicas = 2,
+                retentionMs = 7 * DAY_MS,
+                retentionBytes = -1L,
+                cleanupPolicy = "delete",
+                compressionType = "lz4",
+                partitions = (0 until 6).map { p ->
+                    val r0 = (p % 3) + 1; val r1 = ((p + 1) % 3) + 1; val r2 = ((p + 2) % 3) + 1
+                    RawPartition(p, r0, listOf(r0, r1, r2), listOf(r0, r1, r2), 200_000L, 31_000_000L)
+                },
+                consumerGroups = listOf(ConsumerGroupSummary("opensearch-indexer", "STABLE", 6, 320))
+            ),
+            RawTopic(
+                name = "search.suggestions.v1",
+                minInSyncReplicas = 2,
+                retentionMs = 14 * DAY_MS,
+                retentionBytes = -1L,
+                cleanupPolicy = "delete",
+                compressionType = "lz4",
+                partitions = (0 until 4).map { p ->
+                    RawPartition(p, 1, listOf(1, 2), listOf(1, 2), 0L, 9_500_000L) // Missing ap-southeast-1c!
+                },
+                consumerGroups = listOf(ConsumerGroupSummary("autocomplete-builder", "STABLE", 4, 0))
+            )
+        )
+        val brokers = buildBrokersFromTopics(brokerRacks, capacity, topics, mapOf(
+            "search.catalog.updates" to 42L * GB,
+            "search.suggestions.v1" to 19L * GB
+        ))
+        return RawClusterTelemetry(
+            clusterId = "prod-ap-southeast-search",
+            clusterName = "Prod AP-SE Search",
+            environment = Environment.PROD,
+            region = "ap-southeast-1",
+            bootstrapServers = "b-1.search.ap.kafka.internal:9096,b-2.search.ap.kafka.internal:9096",
+            fetchedAt = now,
+            defaultBrokerDiskCapacityBytes = capacity,
+            controllerId = 501,
+            brokers = brokers,
+            quorum = QuorumState(
+                status = QuorumStatus.HEALTHY, mode = "KRAFT", leaderId = 501, leaderEpoch = 9L, highWatermark = 5_002_440L,
+                voters = listOf(
+                    QuorumNode(501, "LEADER", "ap-southeast-1a", 5_002_440L, 0L, 0L, 0L, true),
+                    QuorumNode(502, "VOTER", "ap-southeast-1b", 5_002_439L, 1L, 110L, 140L, true),
+                    QuorumNode(503, "VOTER", "ap-southeast-1c", 5_002_437L, 3L, 120L, 165L, true)
+                ),
+                observers = emptyList(),
+                maxVoterLag = 3L
+            ),
+            topics = topics
+        )
+    }
+
+    private fun stagingNotifications(): RawClusterTelemetry {
+        val now = Instant.now()
+        val capacity = 400L * GB
+        val brokerRacks = mapOf(1 to "us-east-1a", 2 to "us-east-1b", 3 to "us-east-1c")
+        val topics = listOf(
+            RawTopic(
+                name = "notifications.email.dispatch",
+                minInSyncReplicas = 2,
+                retentionMs = 7 * DAY_MS,
+                retentionBytes = -1L,
+                cleanupPolicy = "delete",
+                compressionType = "lz4",
+                partitions = (0 until 6).map { p ->
+                    val r0 = (p % 3) + 1; val r1 = ((p + 1) % 3) + 1; val r2 = ((p + 2) % 3) + 1
+                    RawPartition(p, r0, listOf(r0, r1, r2), listOf(r0, r1, r2), 10_000L, 1_800_000L)
+                },
+                consumerGroups = listOf(ConsumerGroupSummary("ses-mailer-stg", "STABLE", 3, 0))
+            ),
+            RawTopic(
+                name = "notifications.sms.retry.old",
+                minInSyncReplicas = 1,
+                retentionMs = 60 * DAY_MS,
+                retentionBytes = -1L,
+                cleanupPolicy = "delete",
+                compressionType = "producer",
+                partitions = (0 until 3).map { p ->
+                    RawPartition(p, 1, listOf(1, 2, 3), listOf(1, 2, 3), 0L, 6_400_000L)
+                },
+                consumerGroups = listOf(ConsumerGroupSummary("twilio-relay-v1", "DEAD", 0, 120_000))
+            )
+        )
+        val brokers = buildBrokersFromTopics(brokerRacks, capacity, topics, mapOf(
+            "notifications.email.dispatch" to 8L * GB,
+            "notifications.sms.retry.old" to 15L * GB
+        ))
+        return RawClusterTelemetry(
+            clusterId = "staging-notifications",
+            clusterName = "Staging Notifications (3.9 ZK)",
+            environment = Environment.STAGING,
+            region = "us-east-1",
+            bootstrapServers = "b-1.notify.stg.kafka.internal:9094,b-2.notify.stg.kafka.internal:9094",
+            fetchedAt = now,
+            defaultBrokerDiskCapacityBytes = capacity,
+            controllerId = 1,
+            brokers = brokers,
+            quorum = QuorumState(
+                status = QuorumStatus.ZOOKEEPER_LEGACY,
+                mode = "ZOOKEEPER",
+                leaderId = 1,
+                leaderEpoch = 0L,
+                highWatermark = 0L,
+                voters = listOf(
+                    QuorumNode(1, "CONTROLLER", "us-east-1a", 0L, 0L, null, null, true)
+                ),
+                observers = listOf(
+                    QuorumNode(2, "BROKER", "us-east-1b", 0L, 0L, null, null, true),
+                    QuorumNode(3, "BROKER", "us-east-1c", 0L, 0L, null, null, true)
+                ),
+                maxVoterLag = 0L,
+                notes = listOf(
+                    "Kafka 3.9 ZooKeeper mode (active broker controller: Broker-1).",
+                    "Configure optional 'zookeeperConnect' in clusters.yaml to enable live ZooKeeper ensemble quorum metrics."
+                )
+            ),
+            topics = topics
+        )
+    }
+
+    private fun devMlPipelines(): RawClusterTelemetry {
+        val now = Instant.now()
+        val capacity = 300L * GB
+        val brokerRacks = mapOf(1 to "us-west-2a", 2 to "us-west-2b", 3 to "us-west-2c")
+        val topics = listOf(
+            RawTopic(
+                name = "ml.embeddings.training.v2",
+                minInSyncReplicas = 1,
+                retentionMs = 90 * DAY_MS,
+                retentionBytes = -1L,
+                cleanupPolicy = "delete",
+                compressionType = "uncompressed",
+                partitions = (0 until 6).map { p ->
+                    RawPartition(p, 1, listOf(1, 2), listOf(1, 2), 0L, 28_000_000L) // Missing us-west-2c!
+                },
+                consumerGroups = emptyList()
+            )
+        )
+        val brokers = buildBrokersFromTopics(brokerRacks, capacity, topics, mapOf(
+            "ml.embeddings.training.v2" to 26L * GB
+        ))
+        return RawClusterTelemetry(
+            clusterId = "dev-ml-pipelines",
+            clusterName = "Dev ML Pipelines",
+            environment = Environment.DEV,
+            region = "us-west-2",
+            bootstrapServers = "b-1.ml.dev.kafka.internal:9092,b-2.ml.dev.kafka.internal:9092",
+            fetchedAt = now,
+            defaultBrokerDiskCapacityBytes = capacity,
+            controllerId = 1,
+            brokers = brokers,
+            quorum = QuorumState(
+                status = QuorumStatus.HEALTHY, mode = "KRAFT", leaderId = 1, leaderEpoch = 2L, highWatermark = 220_510L,
+                voters = listOf(
+                    QuorumNode(1, "LEADER", "us-west-2a", 220_510L, 0L, 0L, 0L, true),
+                    QuorumNode(2, "VOTER", "us-west-2b", 220_510L, 0L, 70L, 85L, true),
+                    QuorumNode(3, "VOTER", "us-west-2c", 220_510L, 0L, 75L, 90L, true)
+                ),
+                observers = emptyList(),
+                maxVoterLag = 0L
+            ),
             topics = topics
         )
     }

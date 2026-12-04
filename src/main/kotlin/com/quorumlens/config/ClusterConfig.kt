@@ -7,13 +7,14 @@ import com.quorumlens.model.Environment
 import java.io.File
 
 data class AnalysisConfig(
-    val storageCostPerGbMonthUsd: Double = 0.12,
+    val storageCostPerGbMonthUsd: Double = 0.05,
     val brokerHotUsageThresholdPct: Double = 75.0,
     val brokerDiskSkewRatioThreshold: Double = 1.25,
     val highRetentionDaysThreshold: Int = 30,
     val overPartitionedMinPartitions: Int = 12,
     val overPartitionedMaxAvgPartitionMb: Double = 5.0,
-    val cacheTtlSeconds: Long = 60
+    val cacheTtlSeconds: Long = 60,
+    val maxConcurrentInspections: Int = 5
 )
 
 data class ClusterDefinition(
@@ -23,6 +24,15 @@ data class ClusterDefinition(
     val region: String = "us-east-1",
     val bootstrapServers: String,
     val defaultBrokerDiskCapacityGb: Long = 1000,
+    /**
+     * Metadata mode: "AUTO" (auto-detect KRaft vs ZooKeeper), "KRAFT", or "ZOOKEEPER" (Kafka 3.9 ZK).
+     */
+    val metadataMode: String = "AUTO",
+    /**
+     * Optional ZooKeeper ensemble connection string (e.g. "zk-1:2181,zk-2:2181,zk-3:2181") for Kafka 3.9 ZK clusters.
+     * When set, QuorumLens runs read-only 4-letter-word (`mntr`) probes to display live ZooKeeper quorum health.
+     */
+    val zookeeperConnect: String? = null,
     val properties: Map<String, String> = emptyMap()
 )
 

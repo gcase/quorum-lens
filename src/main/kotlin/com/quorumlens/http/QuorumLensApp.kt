@@ -46,7 +46,13 @@ object QuorumLensJson : ConfigurableJackson(
 )
 
 data class ApiError(val error: String, val timestamp: Instant = Instant.now())
-data class HealthResponse(val status: String, val mode: String, val readOnly: Boolean, val clusters: Int)
+data class HealthResponse(
+    val status: String,
+    val mode: String,
+    val readOnly: Boolean,
+    val clusters: Int,
+    val maxConcurrentInspections: Int
+)
 data class ReassignmentResponse(val clusterId: String, val type: String, val target: String, val fileName: String, val planJson: String)
 
 /**
@@ -66,30 +72,39 @@ object QuorumLensApp {
                         status = "UP",
                         mode = modeLabel,
                         readOnly = true,
-                        clusters = registry.listClusterIds().size
+                        clusters = registry.listClusterIds().size,
+                        maxConcurrentInspections = registry.maxConcurrentInspections()
                     )
                 )
             },
 
             "/api/overview" bind GET to { req ->
                 val refresh = req.query("refresh").equals("true", ignoreCase = true)
-                jsonOk(registry.getFleetOverview(forceRefresh = refresh))
+                val search = req.query("search")
+                jsonOk(registry.getFleetOverview(forceRefresh = refresh, search = search))
+            },
+
+            "/api/refresh" bind POST to {
+                jsonOk(registry.getFleetOverview(forceRefresh = true))
             },
 
             "/api/clusters" bind GET to { req ->
                 val refresh = req.query("refresh").equals("true", ignoreCase = true)
-                jsonOk(registry.getAllSnapshots(forceRefresh = refresh).map { it.summary })
+                val search = req.query("search")
+                jsonOk(registry.getFleetOverview(forceRefresh = refresh, search = search).clusters)
             },
 
             "/api/clusters/{clusterId}" bind GET to { req ->
                 val id = req.path("clusterId").orEmpty()
-                val snapshot = registry.getSnapshot(id)
+                val wait = req.query("wait").equals("true", ignoreCase = true)
+                val snapshot = registry.getSnapshot(id, wait = wait)
                 if (snapshot == null) notFound("Cluster '$id' not found") else jsonOk(snapshot)
             },
 
             "/api/clusters/{clusterId}/refresh" bind POST to { req ->
                 val id = req.path("clusterId").orEmpty()
-                val snapshot = registry.getSnapshot(id, forceRefresh = true)
+                val wait = req.query("wait").equals("true", ignoreCase = true)
+                val snapshot = registry.getSnapshot(id, forceRefresh = true, wait = wait)
                 if (snapshot == null) notFound("Cluster '$id' not found") else jsonOk(snapshot)
             },
 

@@ -7,8 +7,11 @@ import org.http4k.core.Method.POST
 import org.http4k.core.Request
 import org.http4k.core.Status.Companion.NOT_FOUND
 import org.http4k.core.Status.Companion.OK
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 
 /**
@@ -16,25 +19,52 @@ import org.junit.jupiter.api.Test
  */
 class QuorumLensHttpTest {
 
-    private val registry = ClusterRegistry(DemoClusters.allInspectors())
-    private val app = QuorumLensApp.create(registry, modeLabel = "DEMO")
+    private lateinit var registry: ClusterRegistry
+    private lateinit var app: org.http4k.core.HttpHandler
 
-    @Test
-    fun `health endpoint reports read-only UP status`() {
-        val response = app(Request(GET, "/api/health"))
-        assertEquals(OK, response.status)
-        assertTrue(response.bodyString().contains("\"readOnly\":true"))
-        assertTrue(response.bodyString().contains("\"clusters\":4"))
+    @BeforeEach
+    fun setUp() {
+        registry = ClusterRegistry(DemoClusters.allInspectors(simulateLatency = false))
+        registry.awaitAllReady()
+        app = QuorumLensApp.create(registry, modeLabel = "DEMO")
+    }
+
+    @AfterEach
+    fun tearDown() {
+        registry.close()
     }
 
     @Test
-    fun `fleet overview aggregates all demo clusters`() {
+    fun `health endpoint reports read-only UP status and bounded concurrency`() {
+        val response = app(Request(GET, "/api/health"))
+        assertEquals(OK, response.status)
+        val body = response.bodyString()
+        assertTrue(body.contains("\"readOnly\":true"))
+        assertTrue(body.contains("\"clusters\":8"))
+        assertTrue(body.contains("\"maxConcurrentInspections\":5"))
+    }
+
+    @Test
+    fun `fleet overview aggregates all demo clusters and defaults cost to 0_05`() {
         val response = app(Request(GET, "/api/overview"))
         assertEquals(OK, response.status)
         val body = response.bodyString()
-        assertTrue(body.contains("\"clusterCount\":4"))
+        assertTrue(body.contains("\"clusterCount\":8"))
+        assertTrue(body.contains("\"readyClusters\":8"))
+        assertTrue(body.contains("\"loadingClusters\":0"))
+        assertTrue(body.contains("\"storageCostPerGbMonthUsd\":0.05"))
         assertTrue(body.contains("prod-us-east-orders"))
         assertTrue(body.contains("prod-eu-west-payments"))
+    }
+
+    @Test
+    fun `fleet overview supports filtering clusters by name or region`() {
+        val response = app(Request(GET, "/api/overview?search=payments"))
+        assertEquals(OK, response.status)
+        val body = response.bodyString()
+        assertTrue(body.contains("\"clusterCount\":1"))
+        assertTrue(body.contains("prod-eu-west-payments"))
+        assertFalse(body.contains("prod-us-east-orders"))
     }
 
     @Test
@@ -60,8 +90,9 @@ class QuorumLensHttpTest {
     }
 
     @Test
-    fun `unknown cluster returns 404 and refresh returns 200`() {
+    fun `unknown cluster returns 404 and refresh endpoints return 200`() {
         assertEquals(NOT_FOUND, app(Request(GET, "/api/clusters/does-not-exist")).status)
         assertEquals(OK, app(Request(POST, "/api/clusters/prod-us-east-orders/refresh")).status)
+        assertEquals(OK, app(Request(POST, "/api/refresh")).status)
     }
 }

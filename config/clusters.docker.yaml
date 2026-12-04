@@ -1,11 +1,12 @@
 analysis:
-  storageCostPerGbMonthUsd: 0.12
+  storageCostPerGbMonthUsd: 0.05
   brokerHotUsageThresholdPct: 75.0
   brokerDiskSkewRatioThreshold: 1.25
   highRetentionDaysThreshold: 30
   overPartitionedMinPartitions: 12
   overPartitionedMaxAvgPartitionMb: 5.0
   cacheTtlSeconds: 15
+  maxConcurrentInspections: 5
 
 clusters:
   - id: docker-kraft-3az

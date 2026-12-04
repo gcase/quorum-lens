@@ -275,6 +275,7 @@ class WasteAndHealthAnalyzer(
             bootstrapServers = raw.bootstrapServers,
             health = health,
             quorumStatus = raw.quorum.status,
+            metadataMode = raw.quorum.mode,
             brokerCount = brokerAudits.size,
             availabilityZones = allAzs,
             topicCount = topicAudits.size,
@@ -314,40 +315,77 @@ class WasteAndHealthAnalyzer(
 
         fun nextId(prefix: String) = "${raw.clusterId}-$prefix-${seq++}"
 
-        // A. Quorum Risks
+        // A. Quorum Risks (tailored for KRaft vs Kafka 3.9 ZooKeeper)
         if (raw.quorum.status == QuorumStatus.NO_QUORUM || raw.quorum.status == QuorumStatus.DEGRADED) {
             val severity = if (raw.quorum.status == QuorumStatus.NO_QUORUM) Severity.CRITICAL else Severity.HIGH
-            val lagging = raw.quorum.voters.filter { !it.healthy }.joinToString { "controller-${it.replicaId} (lag=${it.lag})" }
-            recs += Recommendation(
-                id = nextId("quorum"),
-                clusterId = raw.clusterId,
-                category = RecommendationCategory.QUORUM_RISK,
-                severity = severity,
-                title = "KRaft Metadata Quorum ${raw.quorum.status.name.replace('_', ' ')}",
-                summary = raw.quorum.notes.joinToString(" ").ifBlank {
-                    "KRaft voter replication lag detected (max lag ${raw.quorum.maxVoterLag})."
-                },
-                affectedResource = "kraft-quorum",
-                reclaimableBytes = 0L,
-                estimatedMonthlySavingsUsd = 0.0,
-                evidence = mapOf(
-                    "leaderId" to (raw.quorum.leaderId?.toString() ?: "NONE"),
-                    "leaderEpoch" to raw.quorum.leaderEpoch.toString(),
-                    "highWatermark" to raw.quorum.highWatermark.toString(),
-                    "maxVoterLag" to raw.quorum.maxVoterLag.toString(),
-                    "unhealthyVoters" to lagging.ifBlank { "n/a" }
-                ),
-                remediation = RemediationPlan(
-                    summary = "Inspect controller voter replication status and network/disk latency on lagging voter nodes.",
-                    dryRunCommands = listOf(
-                        "kafka-metadata-quorum.sh --bootstrap-server $bs describe --status",
-                        "kafka-metadata-quorum.sh --bootstrap-server $bs describe --replication"
+            val isZk = raw.quorum.mode.equals("ZOOKEEPER", ignoreCase = true)
+
+            if (isZk) {
+                val unhealthyZk = raw.quorum.zookeeperEnsemble.filter { !it.healthy }.joinToString { "${it.host}:${it.port}" }
+                val firstZk = raw.quorum.zookeeperEnsemble.firstOrNull()
+                val zkCmd = firstZk?.let { "echo mntr | nc ${it.host} ${it.port}" } ?: "echo mntr | nc <zk-host> 2181"
+                recs += Recommendation(
+                    id = nextId("quorum"),
+                    clusterId = raw.clusterId,
+                    category = RecommendationCategory.QUORUM_RISK,
+                    severity = severity,
+                    title = "ZooKeeper Ensemble Quorum ${raw.quorum.status.name.replace('_', ' ')}",
+                    summary = raw.quorum.notes.joinToString(" ").ifBlank {
+                        "ZooKeeper ensemble health issue detected on Kafka 3.9 cluster."
+                    },
+                    affectedResource = "zookeeper-quorum",
+                    reclaimableBytes = 0L,
+                    estimatedMonthlySavingsUsd = 0.0,
+                    evidence = mapOf(
+                        "metadataMode" to "ZOOKEEPER",
+                        "activeControllerBroker" to (raw.quorum.leaderId?.toString() ?: "NONE"),
+                        "healthyZkNodes" to "${raw.quorum.zookeeperEnsemble.count { it.healthy }}/${raw.quorum.zookeeperEnsemble.size}",
+                        "unhealthyZkNodes" to unhealthyZk.ifBlank { "n/a" }
                     ),
-                    executionCommands = listOf(
-                        "# Check controller logs and disk I/O wait on lagging voter nodes before triggering controller failover."
+                    remediation = RemediationPlan(
+                        summary = "Verify ZooKeeper ensemble connectivity, leader election, and disk fsync latency on unhealthy ZK nodes.",
+                        dryRunCommands = listOf(
+                            zkCmd,
+                            "kafka-broker-api-versions.sh --bootstrap-server $bs | head -n 5"
+                        ),
+                        executionCommands = listOf(
+                            "# Inspect ZooKeeper logs (zookeeper.out) and disk I/O on unhealthy nodes before restarting any ZK member."
+                        )
                     )
                 )
-            )
+            } else {
+                val lagging = raw.quorum.voters.filter { !it.healthy }.joinToString { "controller-${it.replicaId} (lag=${it.lag})" }
+                recs += Recommendation(
+                    id = nextId("quorum"),
+                    clusterId = raw.clusterId,
+                    category = RecommendationCategory.QUORUM_RISK,
+                    severity = severity,
+                    title = "KRaft Metadata Quorum ${raw.quorum.status.name.replace('_', ' ')}",
+                    summary = raw.quorum.notes.joinToString(" ").ifBlank {
+                        "KRaft voter replication lag detected (max lag ${raw.quorum.maxVoterLag})."
+                    },
+                    affectedResource = "kraft-quorum",
+                    reclaimableBytes = 0L,
+                    estimatedMonthlySavingsUsd = 0.0,
+                    evidence = mapOf(
+                        "leaderId" to (raw.quorum.leaderId?.toString() ?: "NONE"),
+                        "leaderEpoch" to raw.quorum.leaderEpoch.toString(),
+                        "highWatermark" to raw.quorum.highWatermark.toString(),
+                        "maxVoterLag" to raw.quorum.maxVoterLag.toString(),
+                        "unhealthyVoters" to lagging.ifBlank { "n/a" }
+                    ),
+                    remediation = RemediationPlan(
+                        summary = "Inspect controller voter replication status and network/disk latency on lagging voter nodes.",
+                        dryRunCommands = listOf(
+                            "kafka-metadata-quorum.sh --bootstrap-server $bs describe --status",
+                            "kafka-metadata-quorum.sh --bootstrap-server $bs describe --replication"
+                        ),
+                        executionCommands = listOf(
+                            "# Check controller logs and disk I/O wait on lagging voter nodes before triggering controller failover."
+                        )
+                    )
+                )
+            }
         }
 
         // B. URP & Offline Partitions

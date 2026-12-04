@@ -22,6 +22,9 @@ import org.apache.kafka.common.GroupState
 import org.apache.kafka.common.Node
 import org.apache.kafka.common.TopicPartition
 import org.apache.kafka.common.config.ConfigResource
+import org.apache.kafka.common.errors.ClusterAuthorizationException
+import org.apache.kafka.common.errors.InvalidRequestException
+import org.apache.kafka.common.errors.UnsupportedEndpointTypeException
 import org.apache.kafka.common.errors.UnsupportedVersionException
 import org.slf4j.LoggerFactory
 import java.time.Duration
@@ -51,6 +54,9 @@ class KafkaAdminClusterInspector(
 
     override val clusterId: String = definition.id
     override val clusterName: String = definition.name
+    override val environment = definition.environment
+    override val region: String = definition.region
+    override val bootstrapServers: String = definition.bootstrapServers
 
     private val adminClient: AdminClient by lazy {
         val props = Properties().apply {
@@ -74,8 +80,8 @@ class KafkaAdminClusterInspector(
         val rackByNodeId = nodes.associate { it.id() to it.rack() }
         val brokerIds = nodes.map { it.id() }
 
-        // 1. KRaft Quorum telemetry (gracefully handles ZooKeeper-based clusters)
-        val quorum = inspectQuorum(rackByNodeId, now)
+        // 1. Metadata Quorum telemetry (supports both Kafka 4.x KRaft and Kafka 3.9 ZooKeeper clusters)
+        val quorum = inspectQuorum(controller, nodes, rackByNodeId, now)
 
         // 2. Per-broker log-dir disk usage (exact per-partition byte footprints)
         val logDirsByBroker = inspectLogDirs(brokerIds)
@@ -161,7 +167,24 @@ class KafkaAdminClusterInspector(
         )
     }
 
-    private fun inspectQuorum(rackByNodeId: Map<Int, String?>, now: Instant): QuorumState {
+    private fun inspectQuorum(
+        controller: Node?,
+        allBrokers: List<Node>,
+        rackByNodeId: Map<Int, String?>,
+        now: Instant
+    ): QuorumState {
+        // Explicit ZooKeeper mode (Kafka 3.9 ZK) or zookeeperConnect configured in AUTO mode:
+        // skip DescribeMetadataQuorum RPC and inspect ZooKeeper-elected controller + optional ZK ensemble directly.
+        if (definition.metadataMode.equals("ZOOKEEPER", ignoreCase = true) ||
+            (definition.metadataMode.equals("AUTO", ignoreCase = true) && !definition.zookeeperConnect.isNullOrBlank())
+        ) {
+            return ZooKeeperQuorumProber.buildZooKeeperQuorumState(
+                controller = controller,
+                allBrokers = allBrokers,
+                zookeeperConnect = definition.zookeeperConnect
+            )
+        }
+
         return try {
             val info: QuorumInfo = adminClient.describeMetadataQuorum()
                 .quorumInfo()
@@ -235,38 +258,54 @@ class KafkaAdminClusterInspector(
                 notes = notes
             )
         } catch (ex: ExecutionException) {
-            if (ex.cause is UnsupportedVersionException) {
-                QuorumState(
-                    status = QuorumStatus.ZOOKEEPER_LEGACY,
-                    mode = "ZOOKEEPER",
-                    leaderId = null,
-                    leaderEpoch = 0L,
-                    highWatermark = 0L,
-                    voters = emptyList(),
-                    observers = emptyList(),
-                    maxVoterLag = 0L,
-                    notes = listOf("Cluster does not expose KRaft DescribeQuorum API (legacy ZooKeeper mode).")
-                )
-            } else {
-                logger.warn("Failed to describe metadata quorum for cluster ${definition.id}: ${ex.message}")
-                QuorumState(
-                    status = QuorumStatus.UNKNOWN,
-                    mode = "UNKNOWN",
-                    leaderId = null,
-                    leaderEpoch = 0L,
-                    highWatermark = 0L,
-                    voters = emptyList(),
-                    observers = emptyList(),
-                    maxVoterLag = 0L,
-                    notes = listOf("DescribeMetadataQuorum error: ${ex.cause?.message ?: ex.message}")
-                )
+            val cause = ex.cause
+            when (cause) {
+                is UnsupportedVersionException,
+                is UnsupportedEndpointTypeException,
+                is InvalidRequestException -> {
+                    // Kafka 3.9 ZooKeeper brokers do not serve DescribeMetadataQuorum; gracefully fall back to ZK mode
+                    logger.info("Cluster '${definition.id}' does not expose KRaft DescribeMetadataQuorum (${cause.javaClass.simpleName}); treating as Kafka 3.9 ZooKeeper mode.")
+                    ZooKeeperQuorumProber.buildZooKeeperQuorumState(
+                        controller = controller,
+                        allBrokers = allBrokers,
+                        zookeeperConnect = definition.zookeeperConnect
+                    )
+                }
+                is ClusterAuthorizationException -> {
+                    logger.warn("Missing Cluster DESCRIBE ACL for DescribeMetadataQuorum on cluster ${definition.id}")
+                    QuorumState(
+                        status = QuorumStatus.UNKNOWN,
+                        mode = "UNKNOWN",
+                        leaderId = controller?.id(),
+                        leaderEpoch = 0L,
+                        highWatermark = 0L,
+                        voters = emptyList(),
+                        observers = emptyList(),
+                        maxVoterLag = 0L,
+                        notes = listOf("Missing ACL: grant DESCRIBE on Cluster resource to inspect metadata quorum.")
+                    )
+                }
+                else -> {
+                    logger.warn("Failed to describe metadata quorum for cluster ${definition.id}: ${ex.message}")
+                    QuorumState(
+                        status = QuorumStatus.UNKNOWN,
+                        mode = "UNKNOWN",
+                        leaderId = controller?.id(),
+                        leaderEpoch = 0L,
+                        highWatermark = 0L,
+                        voters = emptyList(),
+                        observers = emptyList(),
+                        maxVoterLag = 0L,
+                        notes = listOf("DescribeMetadataQuorum error: ${cause?.message ?: ex.message}")
+                    )
+                }
             }
         } catch (ex: Exception) {
             logger.warn("Failed to describe metadata quorum for cluster ${definition.id}: ${ex.message}")
             QuorumState(
                 status = QuorumStatus.UNKNOWN,
                 mode = "UNKNOWN",
-                leaderId = null,
+                leaderId = controller?.id(),
                 leaderEpoch = 0L,
                 highWatermark = 0L,
                 voters = emptyList(),
@@ -336,9 +375,20 @@ class KafkaAdminClusterInspector(
         latestOffsets: Map<TopicPartition, Long>
     ): Map<String, List<ConsumerGroupSummary>> {
         return runCatching {
-            val listings = adminClient.listGroups(ListGroupsOptions.forConsumerGroups())
-                .all()
-                .get(timeoutSeconds, TimeUnit.SECONDS)
+            val listings = try {
+                adminClient.listGroups(ListGroupsOptions.forConsumerGroups())
+                    .all()
+                    .get(timeoutSeconds, TimeUnit.SECONDS)
+            } catch (ex: ExecutionException) {
+                if (ex.cause is UnsupportedVersionException) {
+                    // Fallback for Kafka 3.9/older brokers that do not support ListGroups TypesFilter
+                    adminClient.listGroups()
+                        .all()
+                        .get(timeoutSeconds, TimeUnit.SECONDS)
+                } else {
+                    throw ex
+                }
+            }
             if (listings.isEmpty()) return emptyMap()
 
             val groupIds = listings.map { it.groupId() }
@@ -346,12 +396,21 @@ class KafkaAdminClusterInspector(
                 .all()
                 .get(timeoutSeconds, TimeUnit.SECONDS)
 
-            val offsetsByGroup = runCatching {
+            val offsetsByGroup = try {
                 val specs = groupIds.associateWith { ListConsumerGroupOffsetsSpec() }
                 adminClient.listConsumerGroupOffsets(specs)
                     .all()
                     .get(timeoutSeconds, TimeUnit.SECONDS)
-            }.getOrDefault(emptyMap())
+            } catch (ex: Exception) {
+                logger.debug("Batched listConsumerGroupOffsets failed on cluster ${definition.id}, falling back per group: ${ex.message}")
+                groupIds.associateWith { gid ->
+                    runCatching {
+                        adminClient.listConsumerGroupOffsets(mapOf(gid to ListConsumerGroupOffsetsSpec()))
+                            .partitionsToOffsetAndMetadata(gid)
+                            .get(timeoutSeconds, TimeUnit.SECONDS)
+                    }.getOrDefault(emptyMap())
+                }
+            }
 
             val byTopic = mutableMapOf<String, MutableList<ConsumerGroupSummary>>()
 
