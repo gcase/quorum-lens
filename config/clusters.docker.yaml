@@ -1,0 +1,20 @@
+analysis:
+  storageCostPerGbMonthUsd: 0.12
+  brokerHotUsageThresholdPct: 75.0
+  brokerDiskSkewRatioThreshold: 1.25
+  highRetentionDaysThreshold: 30
+  overPartitionedMinPartitions: 12
+  overPartitionedMaxAvgPartitionMb: 5.0
+  cacheTtlSeconds: 15
+
+clusters:
+  - id: docker-kraft-3az
+    name: Docker KRaft 3-AZ Sandbox
+    environment: DEV
+    region: us-east-1
+    bootstrapServers: kafka-1:9092,kafka-2:9092,kafka-3:9092
+    defaultBrokerDiskCapacityGb: 100
+    properties:
+      security.protocol: PLAINTEXT
+      request.timeout.ms: "10000"
+      default.api.timeout.ms: "15000"

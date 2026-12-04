@@ -1,0 +1,17 @@
+<configuration>
+    <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} %-5level [%thread] %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- Keep Apache Kafka AdminClient logs concise -->
+    <logger name="org.apache.kafka" level="WARN" />
+    <logger name="io.undertow" level="WARN" />
+    <logger name="org.xnio" level="WARN" />
+    <logger name="com.quorumlens" level="INFO" />
+
+    <root level="INFO">
+        <appender-ref ref="STDOUT" />
+    </root>
+</configuration>

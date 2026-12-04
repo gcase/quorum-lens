@@ -1,0 +1,45 @@
+# QuorumLens Multi-Cluster Configuration (Read-Only)
+# Copy to config/clusters.yaml and launch with:
+#   ./gradlew run --args="--config=config/clusters.yaml"
+
+analysis:
+  # Used to estimate monthly/annual storage savings (e.g., AWS gp3/EBS + replication overhead)
+  storageCostPerGbMonthUsd: 0.12
+  # Flag broker as hot when disk usage exceeds this % OR exceeds cluster mean by skew ratio
+  brokerHotUsageThresholdPct: 75.0
+  brokerDiskSkewRatioThreshold: 1.25
+  # Flag topics with retention above this threshold as candidates for retention tuning
+  highRetentionDaysThreshold: 30
+  # Flag topics with more than this many partitions when average size per partition is tiny
+  overPartitionedMinPartitions: 12
+  overPartitionedMaxAvgPartitionMb: 5.0
+  # Snapshot cache TTL to avoid hammering AdminClient on busy clusters
+  cacheTtlSeconds: 60
+
+clusters:
+  - id: local-kraft-sandbox
+    name: Local KRaft Sandbox
+    environment: DEV
+    region: us-east-1
+    bootstrapServers: localhost:19092,localhost:29092,localhost:39092
+    # Fallback disk capacity per broker when broker doesn't report KIP-827 totalBytes
+    defaultBrokerDiskCapacityGb: 500
+    properties:
+      security.protocol: PLAINTEXT
+      request.timeout.ms: "10000"
+      default.api.timeout.ms: "15000"
+
+  # Example: Production cluster with SASL/SCRAM-SHA-512 over TLS
+  # - id: prod-us-east-orders
+  #   name: Prod US-East Orders
+  #   environment: PROD
+  #   region: us-east-1
+  #   bootstrapServers: b-1.orders.kafka.internal:9096,b-2.orders.kafka.internal:9096
+  #   defaultBrokerDiskCapacityGb: 2000
+  #   properties:
+  #     security.protocol: SASL_SSL
+  #     sasl.mechanism: SCRAM-SHA-512
+  #     sasl.jaas.config: >-
+  #       org.apache.kafka.common.security.scram.ScramLoginModule required
+  #       username="${KAFKA_ORDERS_USER}"
+  #       password="${KAFKA_ORDERS_PASS}";
