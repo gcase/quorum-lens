@@ -7,9 +7,15 @@
     costRate: 0.05,
     hotDiskPct: 75,
     clusterFilter: "",
+    clusterFilterTimer: null,
     topicSearch: "",
+    topicSearchTimer: null,
     topicFilter: "all", // all | urp | az | unused | waste
+    topicPage: 1,
+    topicPageSize: 100,
     recFilter: "all",
+    recPage: 1,
+    recPageSize: 50,
     overview: null,
     snapshots: {},
     inFlightFetches: new Set(),
@@ -419,10 +425,17 @@
   }
 
   function selectCluster(clusterId) {
+    delete els.workspace.dataset.topicsMountKey;
     state.activeView = clusterId;
     state.topicSearch = "";
     state.topicFilter = "all";
+    state.topicPage = 1;
     state.recFilter = "all";
+    state.recPage = 1;
+    if (state.topicSearchTimer) {
+      clearTimeout(state.topicSearchTimer);
+      state.topicSearchTimer = null;
+    }
     if (state.mode === "LIVE" && !state.snapshots[clusterId]) {
       fetchClusterDetailFromBackend(clusterId);
     }
@@ -981,30 +994,45 @@
     });
   }
 
-  // Tab 3: Topics, URP & AZ Audit
+  // Tab 3: Topics, URP & AZ Audit (debounced, single-pass counts, paginated, delegated events for 5,000+ topics)
   function renderTopicsTab(snap) {
-    const filtered = snap.topics.filter((t) => {
-      const matchesText = !state.topicSearch || t.name.toLowerCase().includes(state.topicSearch.toLowerCase());
-      const matchesFilter =
-        state.topicFilter === "all" ||
-        (state.topicFilter === "urp" && (t.underReplicatedPartitions > 0 || t.offlinePartitions > 0)) ||
-        (state.topicFilter === "az" && !t.isAzBalanced) ||
-        (state.topicFilter === "unused" && t.usageStatus !== "ACTIVE") ||
-        (state.topicFilter === "waste" && t.wasteFlags.length > 0);
-      return matchesText && matchesFilter;
-    });
+    const mountKey = `${snap.summary.id}::${snap.summary.fetchedAt}`;
+    if (els.workspace.dataset.topicsMountKey === mountKey && document.getElementById("topic-search-input")) {
+      // Already mounted for this exact snapshot — avoid tearing down input/focus during background polls
+      return;
+    }
+    els.workspace.dataset.topicsMountKey = mountKey;
+
+    // Single O(N) pass to index lowercase names, lookup map, and chip counts
+    const topicByName = new Map();
+    let urpCount = 0;
+    let azCount = 0;
+    let unusedCount = 0;
+    let wasteCount = 0;
+    for (let i = 0; i < snap.topics.length; i++) {
+      const t = snap.topics[i];
+      if (t._nameLower === undefined) t._nameLower = t.name.toLowerCase();
+      topicByName.set(t.name, t);
+      if (t.underReplicatedPartitions > 0 || t.offlinePartitions > 0) urpCount++;
+      if (!t.isAzBalanced) azCount++;
+      if (t.usageStatus !== "ACTIVE") unusedCount++;
+      if (t.wasteFlags.length > 0) wasteCount++;
+    }
 
     els.workspace.innerHTML = `
       <div class="panel">
         <div class="toolbar">
-          <input id="topic-search-input" class="search-input" type="search" placeholder="Filter topics by name…" value="${esc(state.topicSearch)}" />
-          <div class="filter-chips">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <input id="topic-search-input" class="search-input" type="search" placeholder="Filter ${snap.topics.length.toLocaleString()} topics by name…" value="${esc(state.topicSearch)}" autocomplete="off" />
+            <span id="topic-search-status" class="muted mono" style="font-size:11.5px"></span>
+          </div>
+          <div class="filter-chips" id="topic-filter-chips">
             ${[
-              ["all", `All (${snap.topics.length})`],
-              ["urp", `URP / Offline (${snap.topics.filter((t) => t.underReplicatedPartitions > 0 || t.offlinePartitions > 0).length})`],
-              ["az", `AZ Imbalanced (${snap.topics.filter((t) => !t.isAzBalanced).length})`],
-              ["unused", `Unused / Idle (${snap.topics.filter((t) => t.usageStatus !== "ACTIVE").length})`],
-              ["waste", `Has Waste Flags (${snap.topics.filter((t) => t.wasteFlags.length > 0).length})`]
+              ["all", `All (${snap.topics.length.toLocaleString()})`],
+              ["urp", `URP / Offline (${urpCount.toLocaleString()})`],
+              ["az", `AZ Imbalanced (${azCount.toLocaleString()})`],
+              ["unused", `Unused / Idle (${unusedCount.toLocaleString()})`],
+              ["waste", `Has Waste Flags (${wasteCount.toLocaleString()})`]
             ]
               .map(([k, label]) => `<button class="chip ${state.topicFilter === k ? "active" : ""}" data-tfilter="${k}" type="button">${label}</button>`)
               .join("")}
@@ -1026,81 +1054,176 @@
                 <th>Waste Flags</th>
               </tr>
             </thead>
-            <tbody>
-              ${
-                filtered.length
-                  ? filtered
-                      .map((t) => {
-                        const usageCls = t.usageStatus === "ACTIVE" ? "pill-ok" : t.usageStatus === "EMPTY" ? "pill-neutral" : "pill-warn";
-                        const azBadges = [
-                          ...t.azSpread.map((z) => `<span class="pill pill-ok" style="font-size:10px">${esc(z.split("-").pop())}</span>`),
-                          ...t.missingAzs.map((z) => `<span class="pill pill-az-missing" style="font-size:10px" title="Missing AZ ${esc(z)}">✕ ${esc(z.split("-").pop())}</span>`)
-                        ].join(" ");
-                        return `
-                          <tr class="clickable-row" data-topic-name="${esc(t.name)}">
-                            <td>
-                              <div class="mono" style="font-weight:700">${esc(t.name)}</div>
-                              <div class="muted" style="font-size:11px">${t.activeConsumerGroups} active / ${t.totalConsumerGroups} total groups · ${esc(t.compressionType)}</div>
-                            </td>
-                            <td><span class="pill ${usageCls}">${esc(t.usageStatus)}</span></td>
-                            <td class="mono">${t.partitionCount} / RF ${t.replicationFactor}</td>
-                            <td class="mono ${t.underReplicatedPartitions > 0 || t.offlinePartitions > 0 ? "text-crit" : "text-ok"}">
-                              ${t.underReplicatedPartitions} / ${t.offlinePartitions}
-                            </td>
-                            <td>${azBadges || `<span class="muted">n/a</span>`}</td>
-                            <td class="mono">${formatBytes(t.totalSizeBytes)}</td>
-                            <td class="mono">${formatRetention(t.retentionMs)}</td>
-                            <td class="mono">${formatUsd(t.estimatedMonthlyCostUsd)}</td>
-                            <td>
-                              <div style="display:flex;gap:4px;flex-wrap:wrap">
-                                ${t.wasteFlags.length ? t.wasteFlags.map((f) => `<span class="pill pill-warn" style="font-size:10px">${esc(f)}</span>`).join("") : `<span class="muted">—</span>`}
-                              </div>
-                            </td>
-                          </tr>
-                        `;
-                      })
-                      .join("")
-                  : `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">No topics match the current filter.</td></tr>`
-              }
-            </tbody>
+            <tbody id="topics-tbody"></tbody>
           </table>
         </div>
+        <div id="topics-pagination" class="pagination-bar"></div>
       </div>
     `;
 
+    const tbody = document.getElementById("topics-tbody");
+    const paginationEl = document.getElementById("topics-pagination");
+    const statusEl = document.getElementById("topic-search-status");
     const searchInput = document.getElementById("topic-search-input");
+    const chipsWrap = document.getElementById("topic-filter-chips");
+
+    function updateTopicsTable() {
+      const needle = state.topicSearch.trim().toLowerCase();
+      const filter = state.topicFilter;
+      const filtered = [];
+
+      for (let i = 0; i < snap.topics.length; i++) {
+        const t = snap.topics[i];
+        if (filter === "urp" && t.underReplicatedPartitions <= 0 && t.offlinePartitions <= 0) continue;
+        if (filter === "az" && t.isAzBalanced) continue;
+        if (filter === "unused" && t.usageStatus === "ACTIVE") continue;
+        if (filter === "waste" && t.wasteFlags.length === 0) continue;
+        if (needle && !t._nameLower.includes(needle)) continue;
+        filtered.push(t);
+      }
+
+      const total = filtered.length;
+      const pageSize = state.topicPageSize;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      if (state.topicPage > totalPages) state.topicPage = totalPages;
+      if (state.topicPage < 1) state.topicPage = 1;
+
+      const startIdx = (state.topicPage - 1) * pageSize;
+      const endIdx = Math.min(total, startIdx + pageSize);
+      const pageSlice = filtered.slice(startIdx, endIdx);
+
+      statusEl.textContent = needle ? `${total.toLocaleString()} match${total === 1 ? "" : "es"}` : "";
+
+      if (pageSlice.length === 0) {
+        tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">No topics match the current filter.</td></tr>`;
+      } else {
+        const rows = new Array(pageSlice.length);
+        for (let i = 0; i < pageSlice.length; i++) {
+          const t = pageSlice[i];
+          const usageCls = t.usageStatus === "ACTIVE" ? "pill-ok" : t.usageStatus === "EMPTY" ? "pill-neutral" : "pill-warn";
+          const azBadges = [
+            ...t.azSpread.map((z) => `<span class="pill pill-ok" style="font-size:10px">${esc(z.split("-").pop())}</span>`),
+            ...t.missingAzs.map((z) => `<span class="pill pill-az-missing" style="font-size:10px" title="Missing AZ ${esc(z)}">✕ ${esc(z.split("-").pop())}</span>`)
+          ].join(" ");
+          rows[i] = `
+            <tr class="clickable-row" data-topic-name="${esc(t.name)}">
+              <td>
+                <div class="mono" style="font-weight:700">${esc(t.name)}</div>
+                <div class="muted" style="font-size:11px">${t.activeConsumerGroups} active / ${t.totalConsumerGroups} total groups · ${esc(t.compressionType)}</div>
+              </td>
+              <td><span class="pill ${usageCls}">${esc(t.usageStatus)}</span></td>
+              <td class="mono">${t.partitionCount} / RF ${t.replicationFactor}</td>
+              <td class="mono ${t.underReplicatedPartitions > 0 || t.offlinePartitions > 0 ? "text-crit" : "text-ok"}">
+                ${t.underReplicatedPartitions} / ${t.offlinePartitions}
+              </td>
+              <td>${azBadges || `<span class="muted">n/a</span>`}</td>
+              <td class="mono">${formatBytes(t.totalSizeBytes)}</td>
+              <td class="mono">${formatRetention(t.retentionMs)}</td>
+              <td class="mono">${formatUsd(t.estimatedMonthlyCostUsd)}</td>
+              <td>
+                <div style="display:flex;gap:4px;flex-wrap:wrap">
+                  ${t.wasteFlags.length ? t.wasteFlags.map((f) => `<span class="pill pill-warn" style="font-size:10px">${esc(f)}</span>`).join("") : `<span class="muted">—</span>`}
+                </div>
+              </td>
+            </tr>
+          `;
+        }
+        tbody.innerHTML = rows.join("");
+      }
+
+      if (total <= pageSize && total <= 50) {
+        paginationEl.innerHTML = `<span class="mono">Showing ${total.toLocaleString()} topic${total === 1 ? "" : "s"}</span>`;
+      } else {
+        paginationEl.innerHTML = `
+          <span class="mono">Showing ${(startIdx + 1).toLocaleString()}–${endIdx.toLocaleString()} of ${total.toLocaleString()} topic${total === 1 ? "" : "s"}</span>
+          <div class="pagination-controls">
+            <label class="muted" style="font-size:12px">Rows:
+              <select id="topic-page-size" class="page-size-select">
+                ${[50, 100, 250].map((sz) => `<option value="${sz}" ${sz === pageSize ? "selected" : ""}>${sz}</option>`).join("")}
+              </select>
+            </label>
+            <button id="topic-page-prev" class="btn btn-secondary btn-sm" type="button" ${state.topicPage <= 1 ? "disabled" : ""}>← Prev</button>
+            <span class="mono">Page ${state.topicPage} / ${totalPages}</span>
+            <button id="topic-page-next" class="btn btn-secondary btn-sm" type="button" ${state.topicPage >= totalPages ? "disabled" : ""}>Next →</button>
+          </div>
+        `;
+        document.getElementById("topic-page-prev")?.addEventListener("click", () => {
+          if (state.topicPage > 1) { state.topicPage--; updateTopicsTable(); }
+        });
+        document.getElementById("topic-page-next")?.addEventListener("click", () => {
+          if (state.topicPage < totalPages) { state.topicPage++; updateTopicsTable(); }
+        });
+        document.getElementById("topic-page-size")?.addEventListener("change", (e) => {
+          state.topicPageSize = Number(e.target.value) || 100;
+          state.topicPage = 1;
+          updateTopicsTable();
+        });
+      }
+    }
+
+    // Single delegated click listener on tbody (O(1) lookup via Map)
+    tbody.addEventListener("click", (e) => {
+      const row = e.target.closest("tr[data-topic-name]");
+      if (!row) return;
+      const topic = topicByName.get(row.dataset.topicName);
+      if (topic) openTopicDrawer(snap, topic);
+    });
+
+    // 300ms debounce so typing multi-character topic names stays instant even at 5,000+ topics
     searchInput.addEventListener("input", (e) => {
-      state.topicSearch = e.target.value;
-      renderTopicsTab(snap);
-      const next = document.getElementById("topic-search-input");
-      if (next) {
-        next.focus();
-        next.setSelectionRange(next.value.length, next.value.length);
+      const nextVal = e.target.value;
+      if (state.topicSearchTimer) clearTimeout(state.topicSearchTimer);
+      if (nextVal === "") {
+        state.topicSearch = "";
+        state.topicPage = 1;
+        updateTopicsTable();
+        return;
+      }
+      statusEl.textContent = "filtering…";
+      state.topicSearchTimer = setTimeout(() => {
+        state.topicSearch = nextVal;
+        state.topicPage = 1;
+        updateTopicsTable();
+      }, 300);
+    });
+
+    searchInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        if (state.topicSearchTimer) clearTimeout(state.topicSearchTimer);
+        state.topicSearch = searchInput.value;
+        state.topicPage = 1;
+        updateTopicsTable();
       }
     });
 
-    els.workspace.querySelectorAll("[data-tfilter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.topicFilter = btn.dataset.tfilter;
-        renderTopicsTab(snap);
-      });
+    chipsWrap.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-tfilter]");
+      if (!btn) return;
+      state.topicFilter = btn.dataset.tfilter;
+      state.topicPage = 1;
+      chipsWrap.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === btn));
+      updateTopicsTable();
     });
 
-    els.workspace.querySelectorAll("[data-topic-name]").forEach((row) => {
-      row.addEventListener("click", () => {
-        const topic = snap.topics.find((x) => x.name === row.dataset.topicName);
-        if (topic) openTopicDrawer(snap, topic);
-      });
-    });
+    updateTopicsTable();
   }
 
-  // Tab 4: Waste & Optimization Advisor
+  // Tab 4: Waste & Optimization Advisor (paginated for large topic counts)
   function renderWasteTab(snap) {
+    delete els.workspace.dataset.topicsMountKey;
     const s = snap.summary;
     const filtered = snap.recommendations.filter((r) => state.recFilter === "all" || r.category === state.recFilter);
+    const total = filtered.length;
+    const pageSize = state.recPageSize;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    if (state.recPage > totalPages) state.recPage = totalPages;
+    if (state.recPage < 1) state.recPage = 1;
+    const startIdx = (state.recPage - 1) * pageSize;
+    const endIdx = Math.min(total, startIdx + pageSize);
+    const pageSlice = filtered.slice(startIdx, endIdx);
 
     const categories = [
-      ["all", `All (${snap.recommendations.length})`],
+      ["all", `All (${snap.recommendations.length.toLocaleString()})`],
       ["UNUSED_TOPIC", "Unused Topics"],
       ["AZ_IMBALANCE", "AZ Spread"],
       ["DISK_SKEW", "Disk Skew"],
@@ -1143,21 +1266,41 @@
 
         <div class="rec-list">
           ${
-            filtered.length
-              ? filtered.map((r) => renderRecCardHtml(r, false)).join("")
+            pageSlice.length
+              ? pageSlice.map((r) => renderRecCardHtml(r, false)).join("")
               : `<div class="muted" style="text-align:center;padding:24px">No recommendations in this category.</div>`
           }
         </div>
+
+        ${
+          total > pageSize
+            ? `<div class="pagination-bar">
+                 <span class="mono">Showing ${(startIdx + 1).toLocaleString()}–${endIdx.toLocaleString()} of ${total.toLocaleString()} recommendations</span>
+                 <div class="pagination-controls">
+                   <button id="rec-page-prev" class="btn btn-secondary btn-sm" type="button" ${state.recPage <= 1 ? "disabled" : ""}>← Prev</button>
+                   <span class="mono">Page ${state.recPage} / ${totalPages}</span>
+                   <button id="rec-page-next" class="btn btn-secondary btn-sm" type="button" ${state.recPage >= totalPages ? "disabled" : ""}>Next →</button>
+                 </div>
+               </div>`
+            : ""
+        }
       </div>
     `;
 
     els.workspace.querySelectorAll("[data-rfilter]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.recFilter = btn.dataset.rfilter;
+        state.recPage = 1;
         renderWasteTab(snap);
       });
     });
-    bindRecCardButtons(filtered);
+    document.getElementById("rec-page-prev")?.addEventListener("click", () => {
+      if (state.recPage > 1) { state.recPage--; renderWasteTab(snap); }
+    });
+    document.getElementById("rec-page-next")?.addEventListener("click", () => {
+      if (state.recPage < totalPages) { state.recPage++; renderWasteTab(snap); }
+    });
+    bindRecCardButtons(pageSlice);
   }
 
   function renderRecCardHtml(r, showCluster) {
@@ -1467,20 +1610,30 @@
 
   // Event Bindings
   els.navFleetBtn.addEventListener("click", () => {
+    delete els.workspace.dataset.topicsMountKey;
     state.activeView = "fleet";
     render();
   });
 
   els.clusterFilterInput.addEventListener("input", (e) => {
-    state.clusterFilter = e.target.value;
-    renderSidebar();
-    if (state.activeView === "fleet") {
-      renderFleetView();
+    const val = e.target.value;
+    if (state.clusterFilterTimer) clearTimeout(state.clusterFilterTimer);
+    if (val === "") {
+      state.clusterFilter = "";
+      renderSidebar();
+      if (state.activeView === "fleet") renderFleetView();
+      return;
     }
+    state.clusterFilterTimer = setTimeout(() => {
+      state.clusterFilter = val;
+      renderSidebar();
+      if (state.activeView === "fleet") renderFleetView();
+    }, 150);
   });
 
   els.clusterTabs.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => {
+      delete els.workspace.dataset.topicsMountKey;
       state.activeTab = tab.dataset.tab;
       render();
     });
