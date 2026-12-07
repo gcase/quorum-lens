@@ -8,9 +8,13 @@
     hotDiskPct: 75,
     clusterFilter: "",
     clusterFilterTimer: null,
+    fleetTopicQuery: "",
+    fleetTopicTimer: null,
+    fleetTopicHits: [],
+    historyHours: 168, // 24 | 168 (7d) | 720 (30d) | 0 (All)
     topicSearch: "",
     topicSearchTimer: null,
-    topicFilter: "all", // all | urp | az | unused | waste
+    topicFilter: "all", // all | urp | az | unused | stale30d | stale6m | stale1y | waste
     topicPage: 1,
     topicPageSize: 100,
     recFilter: "all",
@@ -328,7 +332,7 @@
     try {
       const url = forceRefresh
         ? `/api/clusters/${encodeURIComponent(clusterId)}/refresh`
-        : `/api/clusters/${encodeURIComponent(clusterId)}`;
+        : `/api/clusters/${encodeURIComponent(clusterId)}/detail?hours=${state.historyHours}`;
       const res = await fetch(url, forceRefresh ? { method: "POST" } : { cache: "no-store" });
       if (res.ok) {
         state.snapshots[clusterId] = await res.json();
@@ -339,11 +343,72 @@
     }
   }
 
+  async function fetchClusterHistoryFromBackend(clusterId, hours) {
+    try {
+      const res = await fetch(`/api/clusters/${encodeURIComponent(clusterId)}/history?hours=${hours}`, { cache: "no-store" });
+      if (res.ok && state.snapshots[clusterId]) {
+        const hist = await res.json();
+        state.snapshots[clusterId].history = hist.points || [];
+        state.snapshots[clusterId].brokerHistory = hist.brokerHistory || {};
+        render();
+      }
+    } catch {
+      // ignore transient network errors
+    }
+  }
+
+  async function runGlobalTopicSearch(query) {
+    const q = query.trim();
+    if (!q) {
+      state.fleetTopicHits = [];
+      return [];
+    }
+    if (state.mode === "LIVE") {
+      try {
+        const res = await fetch(`/api/topics/search?q=${encodeURIComponent(q)}&limit=30`, { cache: "no-store" });
+        if (res.ok) {
+          state.fleetTopicHits = await res.json();
+          return state.fleetTopicHits;
+        }
+      } catch {
+        return [];
+      }
+    }
+    const lower = q.toLowerCase();
+    const hits = [];
+    Object.values(state.snapshots).forEach((s) => {
+      if (!s || isClusterLoading(s.summary) || !Array.isArray(s.topics)) return;
+      s.topics.forEach((t) => {
+        if (t.name.toLowerCase().includes(lower)) {
+          hits.push({
+            clusterId: s.summary.id,
+            clusterName: s.summary.name,
+            environment: s.summary.environment,
+            region: s.summary.region,
+            topicName: t.name,
+            partitionCount: t.partitionCount,
+            replicationFactor: t.replicationFactor,
+            usageStatus: t.usageStatus,
+            totalSizeBytes: t.totalSizeBytes,
+            lastWrittenAt: t.lastWrittenAt,
+            daysSinceLastWrite: t.daysSinceLastWrite,
+            writeStalenessTag: t.writeStalenessTag,
+            underReplicatedPartitions: t.underReplicatedPartitions,
+            isAzBalanced: t.isAzBalanced
+          });
+        }
+      });
+    });
+    hits.sort((a, b) => b.totalSizeBytes - a.totalSizeBytes);
+    state.fleetTopicHits = hits.slice(0, 30);
+    return state.fleetTopicHits;
+  }
+
   function updateConnectionUI() {
     if (state.mode === "LIVE") {
       els.connDot.className = "status-dot dot-ok";
-      els.connModeLabel.textContent = `http4k API (${state.backendModeLabel})`;
-      els.connSubLabel.textContent = "Parallel non-blocking /api/*";
+      els.connModeLabel.textContent = `http4k + SQLite (${state.backendModeLabel})`;
+      els.connSubLabel.textContent = "WAL DB · server-side paging";
       els.modePill.className = "pill pill-live";
       els.modePill.textContent = `HTTP4K ${state.backendModeLabel}`;
     } else {
@@ -569,7 +634,7 @@
     // Gather all recommendations across currently loaded snapshots matching filter
     const allRecs = Object.values(state.snapshots)
       .filter((s) => s && !isClusterLoading(s.summary) && matchesClusterFilter(s.summary))
-      .flatMap((s) => s.recommendations.map((r) => ({ ...r, clusterName: s.summary.name })))
+      .flatMap((s) => (s.topRecommendations || s.recommendations || []).map((r) => ({ ...r, clusterName: s.summary.name })))
       .sort((a, b) => {
         const order = { CRITICAL: 0, HIGH: 1, MEDIUM: 2, LOW: 3 };
         return (order[a.severity] - order[b.severity]) || (b.reclaimableBytes - a.reclaimableBytes);
@@ -577,9 +642,27 @@
 
     const filterNote = state.clusterFilter.trim()
       ? `Showing ${visibleClusters.length} of ${ov.clusterCount} clusters matching "${esc(state.clusterFilter)}"`
-      : `Click any ready cluster to inspect KRaft quorum, broker disk skew, AZ spread, and copyable remediation plans.`;
+      : `Click any ready cluster to inspect quorum, storage trends over time, broker disk skew, AZ spread, and copyable remediation plans.`;
 
     els.workspace.innerHTML = `
+      <div class="panel">
+        <div class="panel-header" style="margin-bottom:8px">
+          <div>
+            <h2 class="panel-title">Cross-Cluster Topic Search</h2>
+            <div class="panel-sub">Locate any topic across all loaded clusters via indexed SQLite search.</div>
+          </div>
+          <input
+            id="fleet-topic-search-input"
+            class="search-input"
+            type="search"
+            placeholder="Search any topic across all clusters…"
+            value="${esc(state.fleetTopicQuery)}"
+            autocomplete="off"
+          />
+        </div>
+        <div id="fleet-topic-results"></div>
+      </div>
+
       <div class="panel">
         <div class="panel-header">
           <div>
@@ -677,6 +760,74 @@
     });
 
     bindRecCardButtons(allRecs);
+
+    // Wire Cross-Cluster Topic Search
+    const fleetTopicInput = document.getElementById("fleet-topic-search-input");
+    const fleetTopicResultsEl = document.getElementById("fleet-topic-results");
+
+    function renderGlobalTopicHits(hits) {
+      if (!state.fleetTopicQuery.trim()) {
+        fleetTopicResultsEl.innerHTML = "";
+        return;
+      }
+      if (!hits.length) {
+        fleetTopicResultsEl.innerHTML = `<div class="global-search-results muted" style="font-size:12.5px">No topics across the fleet match "${esc(state.fleetTopicQuery)}".</div>`;
+        return;
+      }
+      fleetTopicResultsEl.innerHTML = `
+        <div class="global-search-results table-wrap">
+          <table>
+            <thead>
+              <tr><th>Topic</th><th>Cluster</th><th>Usage</th><th>Last Written</th><th>Size</th><th>Flags</th></tr>
+            </thead>
+            <tbody>
+              ${hits
+                .map((h) => {
+                  const lw = formatLastWritten(h.lastWrittenAt, h.daysSinceLastWrite);
+                  return `
+                    <tr class="clickable-row" data-jump-cluster="${esc(h.clusterId)}" data-jump-topic="${esc(h.topicName)}">
+                      <td class="mono" style="font-weight:700">${esc(h.topicName)}</td>
+                      <td><span class="pill pill-info">${esc(h.clusterName)}</span></td>
+                      <td><span class="pill ${h.usageStatus === "ACTIVE" ? "pill-ok" : "pill-warn"}">${esc(h.usageStatus)}</span></td>
+                      <td class="mono" style="font-size:12px">${esc(lw.date)} <span class="muted">${esc(lw.age)}</span></td>
+                      <td class="mono">${formatBytes(h.totalSizeBytes)}</td>
+                      <td>${h.writeStalenessTag ? renderTopicTagPill(h.writeStalenessTag) : h.underReplicatedPartitions > 0 ? `<span class="pill pill-crit">${h.underReplicatedPartitions} URP</span>` : !h.isAzBalanced ? `<span class="pill pill-warn">AZ SKEW</span>` : `<span class="muted">—</span>`}</td>
+                    </tr>
+                  `;
+                })
+                .join("")}
+            </tbody>
+          </table>
+        </div>
+      `;
+      fleetTopicResultsEl.querySelectorAll("[data-jump-cluster]").forEach((row) => {
+        row.addEventListener("click", () => {
+          state.activeTab = "topics";
+          state.topicSearch = row.dataset.jumpTopic;
+          selectCluster(row.dataset.jumpCluster);
+        });
+      });
+    }
+
+    if (state.fleetTopicQuery.trim()) {
+      renderGlobalTopicHits(state.fleetTopicHits);
+    }
+
+    fleetTopicInput?.addEventListener("input", (e) => {
+      const val = e.target.value;
+      state.fleetTopicQuery = val;
+      if (state.fleetTopicTimer) clearTimeout(state.fleetTopicTimer);
+      if (!val.trim()) {
+        state.fleetTopicHits = [];
+        fleetTopicResultsEl.innerHTML = "";
+        return;
+      }
+      fleetTopicResultsEl.innerHTML = `<div class="global-search-results muted" style="font-size:12px">Searching across fleet…</div>`;
+      state.fleetTopicTimer = setTimeout(async () => {
+        const hits = await runGlobalTopicSearch(val);
+        renderGlobalTopicHits(hits);
+      }, 280);
+    });
   }
 
   function renderClusterView(snap) {
@@ -744,11 +895,225 @@
     else if (state.activeTab === "waste") renderWasteTab(snap);
   }
 
+  // Interactive Dual-Area SVG Chart: Total Storage Usage vs. Reclaimable Usage Over Time
+  function getFilteredHistoryPoints(snap) {
+    const raw = snap.history || [];
+    if (!state.historyHours || state.historyHours <= 0) return raw;
+    const cutoff = Date.now() - state.historyHours * 3_600_000;
+    const subset = raw.filter((p) => Date.parse(p.recordedAt) >= cutoff);
+    return subset.length >= 2 ? subset : raw;
+  }
+
+  function renderStorageHistoryCardHtml(snap) {
+    const points = getFilteredHistoryPoints(snap);
+    const timeframes = [
+      [24, "24h"],
+      [168, "7d"],
+      [720, "30d"],
+      [0, "All"]
+    ];
+
+    const headerHtml = `
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Storage Usage &amp; Reclaimable Waste Over Time</h2>
+          <div class="panel-sub">Persisted cluster history rollups showing total disk footprint vs. reclaimable unused/stale/excess-retention storage.</div>
+        </div>
+        <div class="chart-header-meta">
+          <div class="chart-legend">
+            <span class="legend-item"><span class="legend-swatch" style="background:#38bdf8"></span>Total Storage</span>
+            <span class="legend-item"><span class="legend-swatch" style="background:#10b981"></span>Reclaimable Waste</span>
+          </div>
+          <div class="filter-chips" id="history-timeframe-chips">
+            ${timeframes
+              .map(([hrs, label]) => `<button class="chip ${state.historyHours === hrs ? "active" : ""}" data-hist-hours="${hrs}" type="button">${label}</button>`)
+              .join("")}
+          </div>
+        </div>
+      </div>
+    `;
+
+    if (points.length < 2) {
+      const pt = points[0];
+      return `
+        <div class="panel" id="storage-history-panel">
+          ${headerHtml}
+          <div class="muted" style="padding:20px 6px;font-size:13px">
+            ${pt
+              ? `1 snapshot recorded so far (${formatBytes(pt.totalStorageBytes)} total · ${formatBytes(pt.reclaimableBytes)} reclaimable). The trend chart builds automatically as subsequent refreshes are persisted to SQLite.`
+              : "No historical snapshots recorded yet. Click Refresh or wait for the next inspection cycle."}
+          </div>
+        </div>
+      `;
+    }
+
+    const W = 860;
+    const H = 220;
+    const padL = 68;
+    const padR = 18;
+    const padT = 16;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+
+    const maxBytes = Math.max(1, ...points.map((p) => p.totalStorageBytes)) * 1.12;
+    const xAt = (i) => padL + (i / Math.max(1, points.length - 1)) * plotW;
+    const yAt = (bytes) => padT + plotH - (Math.max(0, bytes) / maxBytes) * plotH;
+
+    const totalCoords = points.map((p, i) => [xAt(i), yAt(p.totalStorageBytes)]);
+    const reclaimCoords = points.map((p, i) => [xAt(i), yAt(p.reclaimableBytes)]);
+
+    const toLine = (coords) => coords.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+    const toArea = (coords) =>
+      `${toLine(coords)} L${coords[coords.length - 1][0].toFixed(1)},${(padT + plotH).toFixed(1)} L${coords[0][0].toFixed(1)},${(padT + plotH).toFixed(1)} Z`;
+
+    const yTicks = [0, 0.25, 0.5, 0.75, 1.0].map((frac) => {
+      const val = maxBytes * frac;
+      const y = yAt(val);
+      return `
+        <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="rgba(148,163,184,0.12)" stroke-dasharray="3,4" />
+        <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" fill="#64748b" font-size="10.5" font-family="ui-monospace,monospace">${esc(formatBytes(val))}</text>
+      `;
+    });
+
+    const labelStep = Math.max(1, Math.floor((points.length - 1) / 5));
+    const xLabels = [];
+    for (let i = 0; i < points.length; i += labelStep) {
+      const d = new Date(points[i].recordedAt);
+      const lbl =
+        state.historyHours === 24
+          ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
+          : d.toLocaleDateString([], { month: "short", day: "numeric" });
+      xLabels.push(`<text x="${xAt(i).toFixed(1)}" y="${H - 8}" text-anchor="middle" fill="#64748b" font-size="10.5" font-family="ui-monospace,monospace">${esc(lbl)}</text>`);
+    }
+
+    const first = points[0];
+    const last = points[points.length - 1];
+    const totalDelta = last.totalStorageBytes - first.totalStorageBytes;
+    const reclaimDelta = last.reclaimableBytes - first.reclaimableBytes;
+    const wastePct = last.totalStorageBytes > 0 ? ((last.reclaimableBytes / last.totalStorageBytes) * 100).toFixed(1) : "0.0";
+    const fmtDelta = (d) => `${d >= 0 ? "+" : "-"}${formatBytes(Math.abs(d))}`;
+
+    return `
+      <div class="panel" id="storage-history-panel">
+        ${headerHtml}
+        <div class="chart-wrap" id="storage-chart-wrap">
+          <svg class="chart-svg" id="storage-history-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+            <defs>
+              <linearGradient id="grad-total" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.32" />
+                <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02" />
+              </linearGradient>
+              <linearGradient id="grad-reclaim" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#10b981" stop-opacity="0.36" />
+                <stop offset="100%" stop-color="#10b981" stop-opacity="0.04" />
+              </linearGradient>
+            </defs>
+            ${yTicks.join("")}
+            <path d="${toArea(totalCoords)}" fill="url(#grad-total)" />
+            <path d="${toLine(totalCoords)}" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" />
+            <path d="${toArea(reclaimCoords)}" fill="url(#grad-reclaim)" />
+            <path d="${toLine(reclaimCoords)}" fill="none" stroke="#10b981" stroke-width="2.2" stroke-linejoin="round" />
+            ${xLabels.join("")}
+            <line id="chart-crosshair" x1="0" y1="${padT}" x2="0" y2="${padT + plotH}" stroke="rgba(226,232,240,0.4)" stroke-dasharray="3,3" visibility="hidden" />
+            <circle id="chart-dot-total" r="4.5" fill="#38bdf8" stroke="#090d14" stroke-width="2" visibility="hidden" />
+            <circle id="chart-dot-reclaim" r="4.5" fill="#10b981" stroke="#090d14" stroke-width="2" visibility="hidden" />
+            <rect id="chart-hit-area" x="${padL}" y="${padT}" width="${plotW}" height="${plotH}" fill="transparent" style="cursor:crosshair" />
+          </svg>
+          <div id="storage-chart-tooltip" class="chart-tooltip hidden"></div>
+        </div>
+        <div class="chart-stats-strip">
+          <span>Total Usage Δ: <strong class="mono ${totalDelta > 0 ? "text-accent" : "text-ok"}">${esc(fmtDelta(totalDelta))}</strong></span>
+          <span>Reclaimable Waste Δ: <strong class="mono ${reclaimDelta > 0 ? "text-warn" : "text-ok"}">${esc(fmtDelta(reclaimDelta))}</strong></span>
+          <span>Current Waste Share: <strong class="mono text-ok">${wastePct}%</strong> (${formatUsd(last.estimatedMonthlySavingsUsd)}/mo)</span>
+          <span class="mono muted" style="margin-left:auto">${points.length} snapshots</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function bindStorageHistoryInteractions(snap) {
+    const chips = document.getElementById("history-timeframe-chips");
+    chips?.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-hist-hours]");
+      if (!btn) return;
+      state.historyHours = Number(btn.dataset.histHours);
+      if (state.mode === "LIVE") {
+        fetchClusterHistoryFromBackend(snap.summary.id, state.historyHours);
+      } else {
+        renderQuorumTab(snap);
+      }
+    });
+
+    const points = getFilteredHistoryPoints(snap);
+    if (points.length < 2) return;
+
+    const svg = document.getElementById("storage-history-svg");
+    const hitArea = document.getElementById("chart-hit-area");
+    const crosshair = document.getElementById("chart-crosshair");
+    const dotTotal = document.getElementById("chart-dot-total");
+    const dotReclaim = document.getElementById("chart-dot-reclaim");
+    const tooltip = document.getElementById("storage-chart-tooltip");
+    const wrap = document.getElementById("storage-chart-wrap");
+    if (!svg || !hitArea || !tooltip || !wrap) return;
+
+    const W = 860, H = 220, padL = 68, padR = 18, padT = 16, padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const maxBytes = Math.max(1, ...points.map((p) => p.totalStorageBytes)) * 1.12;
+    const xAt = (i) => padL + (i / Math.max(1, points.length - 1)) * plotW;
+    const yAt = (bytes) => padT + plotH - (Math.max(0, bytes) / maxBytes) * plotH;
+
+    hitArea.addEventListener("mousemove", (e) => {
+      const rect = svg.getBoundingClientRect();
+      const relX = ((e.clientX - rect.left) / rect.width) * W;
+      const frac = Math.min(1, Math.max(0, (relX - padL) / plotW));
+      const idx = Math.round(frac * (points.length - 1));
+      const pt = points[idx];
+      const cx = xAt(idx);
+      const cyT = yAt(pt.totalStorageBytes);
+      const cyR = yAt(pt.reclaimableBytes);
+
+      crosshair.setAttribute("x1", cx);
+      crosshair.setAttribute("x2", cx);
+      crosshair.setAttribute("visibility", "visible");
+      dotTotal.setAttribute("cx", cx);
+      dotTotal.setAttribute("cy", cyT);
+      dotTotal.setAttribute("visibility", "visible");
+      dotReclaim.setAttribute("cx", cx);
+      dotReclaim.setAttribute("cy", cyR);
+      dotReclaim.setAttribute("visibility", "visible");
+
+      const d = new Date(pt.recordedAt);
+      const pct = pt.totalStorageBytes > 0 ? ((pt.reclaimableBytes / pt.totalStorageBytes) * 100).toFixed(1) : "0.0";
+      tooltip.innerHTML = `
+        <div class="mono muted" style="font-size:11px;margin-bottom:5px">${esc(d.toLocaleString())}</div>
+        <div style="display:flex;justify-content:space-between;gap:12px"><span>Total Storage</span><strong class="mono text-accent">${formatBytes(pt.totalStorageBytes)}</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:12px"><span>Reclaimable</span><strong class="mono text-ok">${formatBytes(pt.reclaimableBytes)} (${pct}%)</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:12px"><span>Est. Savings</span><strong class="mono text-ok">${formatUsd(pt.estimatedMonthlySavingsUsd)}/mo</strong></div>
+        <div style="display:flex;justify-content:space-between;gap:12px"><span>Peak Broker Disk</span><span class="mono">${pt.maxBrokerDiskPct}%</span></div>
+      `;
+      tooltip.classList.remove("hidden");
+      const wrapRect = wrap.getBoundingClientRect();
+      const leftPx = Math.min(wrapRect.width - 210, Math.max(8, e.clientX - wrapRect.left + 14));
+      tooltip.style.left = leftPx + "px";
+      tooltip.style.top = "12px";
+    });
+
+    hitArea.addEventListener("mouseleave", () => {
+      crosshair.setAttribute("visibility", "hidden");
+      dotTotal.setAttribute("visibility", "hidden");
+      dotReclaim.setAttribute("visibility", "hidden");
+      tooltip.classList.add("hidden");
+    });
+  }
+
   // Tab 1: Quorum & Health
   function renderQuorumTab(snap) {
     const q = snap.quorum;
     const isZk = q.mode === "ZOOKEEPER";
-    const urgentRecs = snap.recommendations.slice(0, 4);
+    const urgentRecs = (snap.topRecommendations || snap.recommendations || []).slice(0, 4);
+    const totalRecsCount = snap.summary.recommendationCount ?? (snap.recommendations ? snap.recommendations.length : urgentRecs.length);
     const zkEnsemble = q.zookeeperEnsemble || [];
 
     const quorumPanelBody = isZk
@@ -884,6 +1249,8 @@
       `;
 
     els.workspace.innerHTML = `
+      ${renderStorageHistoryCardHtml(snap)}
+
       <div class="panel">
         ${quorumPanelBody}
       </div>
@@ -895,7 +1262,7 @@
               <h2 class="panel-title">Top Cluster Action Items</h2>
               <div class="panel-sub">Highest priority reliability and waste findings on ${esc(snap.summary.name)}.</div>
             </div>
-            <button class="btn btn-secondary btn-sm" id="btn-jump-waste" type="button">View All (${snap.recommendations.length}) →</button>
+            <button class="btn btn-secondary btn-sm" id="btn-jump-waste" type="button">View All (${totalRecsCount.toLocaleString()}) →</button>
           </div>
           ${
             urgentRecs.length
@@ -916,17 +1283,18 @@
       </div>
     `;
 
+    bindStorageHistoryInteractions(snap);
     document.getElementById("btn-jump-waste")?.addEventListener("click", () => {
       state.activeTab = "waste";
       render();
     });
-    bindRecCardButtons(snap.recommendations);
+    bindRecCardButtons(urgentRecs);
   }
 
   function renderTopicStorageBars(snap) {
-    const total = Math.max(1, snap.topics.reduce((a, t) => a + t.totalSizeBytes, 0));
-    return snap.topics
-      .slice(0, 7)
+    const topTopics = (snap.topTopicsBySize || snap.topics || []).slice(0, 7);
+    const total = Math.max(1, snap.diskStats.totalUsedBytes || topTopics.reduce((a, t) => a + t.totalSizeBytes, 0));
+    return topTopics
       .map((t) => {
         const pct = Math.min(100, (t.totalSizeBytes / total) * 100);
         const fillCls = t.usageStatus !== "ACTIVE" ? "fill-warn" : t.wasteFlags.length ? "fill-crit" : "fill-ok";
@@ -970,6 +1338,14 @@
               const fillCls = b.diskStatus === "HOT" ? "fill-crit" : b.diskStatus === "ELEVATED" ? "fill-warn" : "fill-ok";
               const pillCls = b.diskStatus === "HOT" ? "pill-crit" : b.diskStatus === "ELEVATED" ? "pill-warn" : "pill-ok";
               const topTopic = b.topTopicsByDisk[0];
+              const bHist = (snap.brokerHistory && snap.brokerHistory[b.id]) || [];
+              let trendBadge = "";
+              if (bHist.length >= 2) {
+                const deltaBytes = bHist[bHist.length - 1].diskUsedBytes - bHist[0].diskUsedBytes;
+                const sign = deltaBytes >= 0 ? "+" : "-";
+                const cls = deltaBytes > 5 * 1024 * 1024 * 1024 ? "text-warn" : "muted";
+                trendBadge = `<span class="mono ${cls}" style="font-size:11.5px">Trend: ${sign}${formatBytes(Math.abs(deltaBytes))}</span>`;
+              }
               return `
                 <div class="broker-row ${b.diskStatus === "HOT" ? "broker-hot" : ""}" data-broker-id="${b.id}">
                   <div class="broker-row-top">
@@ -991,7 +1367,7 @@
                     <div class="disk-marker disk-marker-hot" style="left:${Math.min(99, state.hotDiskPct)}%" title="Hot threshold: ${state.hotDiskPct}%"></div>
                   </div>
                   <div style="display:flex;justify-content:space-between;margin-top:8px;font-size:12px;color:var(--text-secondary);flex-wrap:wrap;gap:8px">
-                    <span>${b.partitionCount} replicas · ${b.leaderCount} leaders · ${b.logDirs.length} log dir(s)</span>
+                    <span>${b.partitionCount} replicas · ${b.leaderCount} leaders · ${b.logDirs.length} log dir(s) ${trendBadge ? "· " + trendBadge : ""}</span>
                     <span>Heaviest topic: <strong class="mono" style="color:var(--text-primary)">${topTopic ? `${esc(topTopic.topic)} (${formatBytes(topTopic.sizeBytes)})` : "none"}</strong></span>
                   </div>
                 </div>
@@ -1011,54 +1387,60 @@
     });
   }
 
-  // Tab 3: Topics, URP & AZ Audit (debounced, single-pass counts, paginated, delegated events for 5,000+ topics)
+  // Tab 3: Topics, URP & AZ Audit (SQLite server-side paging in LIVE mode, debounced in-memory paging in DEMO mode)
   function renderTopicsTab(snap) {
     const mountKey = `${snap.summary.id}::${snap.summary.fetchedAt}`;
     if (els.workspace.dataset.topicsMountKey === mountKey && document.getElementById("topic-search-input")) {
-      // Already mounted for this exact snapshot — avoid tearing down input/focus during background polls
       return;
     }
     els.workspace.dataset.topicsMountKey = mountKey;
 
-    // Single O(N) pass to index lowercase names, lookup map, and chip counts
+    const localTopics = Array.isArray(snap.topics) ? snap.topics : null;
     const topicByName = new Map();
-    let urpCount = 0;
-    let azCount = 0;
-    let unusedCount = 0;
-    let stale30dCount = 0;
-    let stale6mCount = 0;
-    let stale1yCount = 0;
-    let wasteCount = 0;
-    for (let i = 0; i < snap.topics.length; i++) {
-      const t = snap.topics[i];
-      if (t._nameLower === undefined) t._nameLower = t.name.toLowerCase();
-      topicByName.set(t.name, t);
-      if (t.underReplicatedPartitions > 0 || t.offlinePartitions > 0) urpCount++;
-      if (!t.isAzBalanced) azCount++;
-      if (t.usageStatus !== "ACTIVE" || t.writeStalenessTag) unusedCount++;
-      if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 30) stale30dCount++;
-      if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 180) stale6mCount++;
-      if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 365) stale1yCount++;
-      if (t.wasteFlags.length > 0) wasteCount++;
+
+    // Use server-computed topicFacets when available (zero client scan on 5,000+ topics!), else compute in 1 pass
+    let facets = snap.topicFacets;
+    if (!facets && localTopics) {
+      let urp = 0, az = 0, unused = 0, s30 = 0, s6m = 0, s1y = 0, waste = 0;
+      for (let i = 0; i < localTopics.length; i++) {
+        const t = localTopics[i];
+        if (t._nameLower === undefined) t._nameLower = t.name.toLowerCase();
+        topicByName.set(t.name, t);
+        if (t.underReplicatedPartitions > 0 || t.offlinePartitions > 0) urp++;
+        if (!t.isAzBalanced) az++;
+        if (t.usageStatus !== "ACTIVE" || t.writeStalenessTag) unused++;
+        if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 30) s30++;
+        if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 180) s6m++;
+        if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 365) s1y++;
+        if (t.wasteFlags.length > 0) waste++;
+      }
+      facets = { total: localTopics.length, urpOrOffline: urp, azImbalanced: az, unusedOrStale: unused, stale30d: s30, stale6m: s6m, stale1y: s1y, hasWasteFlags: waste };
+    } else if (localTopics) {
+      for (let i = 0; i < localTopics.length; i++) {
+        const t = localTopics[i];
+        if (t._nameLower === undefined) t._nameLower = t.name.toLowerCase();
+        topicByName.set(t.name, t);
+      }
     }
+    facets = facets || { total: snap.summary.topicCount || 0, urpOrOffline: 0, azImbalanced: 0, unusedOrStale: 0, stale30d: 0, stale6m: 0, stale1y: 0, hasWasteFlags: 0 };
 
     els.workspace.innerHTML = `
       <div class="panel">
         <div class="toolbar">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-            <input id="topic-search-input" class="search-input" type="search" placeholder="Filter ${snap.topics.length.toLocaleString()} topics by name…" value="${esc(state.topicSearch)}" autocomplete="off" />
+            <input id="topic-search-input" class="search-input" type="search" placeholder="Filter ${facets.total.toLocaleString()} topics by name…" value="${esc(state.topicSearch)}" autocomplete="off" />
             <span id="topic-search-status" class="muted mono" style="font-size:11.5px"></span>
           </div>
           <div class="filter-chips" id="topic-filter-chips">
             ${[
-              ["all", `All (${snap.topics.length.toLocaleString()})`],
-              ["urp", `URP / Offline (${urpCount.toLocaleString()})`],
-              ["az", `AZ Imbalanced (${azCount.toLocaleString()})`],
-              ["unused", `Unused / Stale (${unusedCount.toLocaleString()})`],
-              ["stale30d", `No Writes 30d+ (${stale30dCount.toLocaleString()})`],
-              ["stale6m", `No Writes 6m+ (${stale6mCount.toLocaleString()})`],
-              ["stale1y", `No Writes 1y+ (${stale1yCount.toLocaleString()})`],
-              ["waste", `Has Waste Flags (${wasteCount.toLocaleString()})`]
+              ["all", `All (${facets.total.toLocaleString()})`],
+              ["urp", `URP / Offline (${facets.urpOrOffline.toLocaleString()})`],
+              ["az", `AZ Imbalanced (${facets.azImbalanced.toLocaleString()})`],
+              ["unused", `Unused / Stale (${facets.unusedOrStale.toLocaleString()})`],
+              ["stale30d", `No Writes 30d+ (${facets.stale30d.toLocaleString()})`],
+              ["stale6m", `No Writes 6m+ (${facets.stale6m.toLocaleString()})`],
+              ["stale1y", `No Writes 1y+ (${facets.stale1y.toLocaleString()})`],
+              ["waste", `Has Waste Flags (${facets.hasWasteFlags.toLocaleString()})`]
             ]
               .map(([k, label]) => `<button class="chip ${state.topicFilter === k ? "active" : ""}" data-tfilter="${k}" type="button">${label}</button>`)
               .join("")}
@@ -1093,36 +1475,12 @@
     const statusEl = document.getElementById("topic-search-status");
     const searchInput = document.getElementById("topic-search-input");
     const chipsWrap = document.getElementById("topic-filter-chips");
+    let querySeq = 0;
 
-    function updateTopicsTable() {
-      const needle = state.topicSearch.trim().toLowerCase();
-      const filter = state.topicFilter;
-      const filtered = [];
-
-      for (let i = 0; i < snap.topics.length; i++) {
-        const t = snap.topics[i];
-        if (filter === "urp" && t.underReplicatedPartitions <= 0 && t.offlinePartitions <= 0) continue;
-        if (filter === "az" && t.isAzBalanced) continue;
-        if (filter === "unused" && t.usageStatus === "ACTIVE" && !t.writeStalenessTag) continue;
-        if (filter === "stale30d" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 30)) continue;
-        if (filter === "stale6m" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 180)) continue;
-        if (filter === "stale1y" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 365)) continue;
-        if (filter === "waste" && t.wasteFlags.length === 0) continue;
-        if (needle && !t._nameLower.includes(needle)) continue;
-        filtered.push(t);
-      }
-
-      const total = filtered.length;
-      const pageSize = state.topicPageSize;
-      const totalPages = Math.max(1, Math.ceil(total / pageSize));
-      if (state.topicPage > totalPages) state.topicPage = totalPages;
-      if (state.topicPage < 1) state.topicPage = 1;
-
-      const startIdx = (state.topicPage - 1) * pageSize;
-      const endIdx = Math.min(total, startIdx + pageSize);
-      const pageSlice = filtered.slice(startIdx, endIdx);
-
+    function renderTopicsPageData(pageSlice, total, page, pageSize, totalPages, needle) {
       statusEl.textContent = needle ? `${total.toLocaleString()} match${total === 1 ? "" : "es"}` : "";
+      const startIdx = (page - 1) * pageSize;
+      const endIdx = Math.min(total, startIdx + pageSize);
 
       if (pageSlice.length === 0) {
         tbody.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">No topics match the current filter.</td></tr>`;
@@ -1130,6 +1488,7 @@
         const rows = new Array(pageSlice.length);
         for (let i = 0; i < pageSlice.length; i++) {
           const t = pageSlice[i];
+          topicByName.set(t.name, t);
           const usageCls = t.usageStatus === "ACTIVE" ? "pill-ok" : t.usageStatus === "EMPTY" ? "pill-neutral" : "pill-warn";
           const lw = formatLastWritten(t.lastWrittenAt, t.daysSinceLastWrite);
           const lwColor =
@@ -1185,9 +1544,9 @@
                 ${[50, 100, 250].map((sz) => `<option value="${sz}" ${sz === pageSize ? "selected" : ""}>${sz}</option>`).join("")}
               </select>
             </label>
-            <button id="topic-page-prev" class="btn btn-secondary btn-sm" type="button" ${state.topicPage <= 1 ? "disabled" : ""}>← Prev</button>
-            <span class="mono">Page ${state.topicPage} / ${totalPages}</span>
-            <button id="topic-page-next" class="btn btn-secondary btn-sm" type="button" ${state.topicPage >= totalPages ? "disabled" : ""}>Next →</button>
+            <button id="topic-page-prev" class="btn btn-secondary btn-sm" type="button" ${page <= 1 ? "disabled" : ""}>← Prev</button>
+            <span class="mono">Page ${page} / ${totalPages}</span>
+            <button id="topic-page-next" class="btn btn-secondary btn-sm" type="button" ${page >= totalPages ? "disabled" : ""}>Next →</button>
           </div>
         `;
         document.getElementById("topic-page-prev")?.addEventListener("click", () => {
@@ -1204,12 +1563,83 @@
       }
     }
 
-    // Single delegated click listener on tbody (O(1) lookup via Map)
-    tbody.addEventListener("click", (e) => {
+    async function updateTopicsTable() {
+      const needle = state.topicSearch.trim();
+      const filter = state.topicFilter;
+
+      if (state.mode === "LIVE" && !localTopics) {
+        const mySeq = ++querySeq;
+        statusEl.textContent = "querying…";
+        const params = new URLSearchParams();
+        params.set("page", String(state.topicPage));
+        params.set("pageSize", String(state.topicPageSize));
+        if (needle) params.set("search", needle);
+        if (filter === "urp") params.set("urpOnly", "true");
+        if (filter === "az") params.set("azIssue", "true");
+        if (filter === "unused") params.set("unusedOrStale", "true");
+        if (filter === "stale30d") params.set("stale", "30d");
+        if (filter === "stale6m") params.set("stale", "6m");
+        if (filter === "stale1y") params.set("stale", "1y");
+        if (filter === "waste") params.set("wasteOnly", "true");
+
+        try {
+          const res = await fetch(`/api/clusters/${encodeURIComponent(snap.summary.id)}/topics?${params.toString()}`, { cache: "no-store" });
+          if (!res.ok || mySeq !== querySeq) return;
+          const pageData = await res.json();
+          state.topicPage = pageData.page;
+          renderTopicsPageData(pageData.items, pageData.total, pageData.page, pageData.pageSize, pageData.totalPages, needle);
+        } catch {
+          statusEl.textContent = "query error";
+        }
+        return;
+      }
+
+      // Standalone DEMO mode in-memory paginated path
+      const lowerNeedle = needle.toLowerCase();
+      const filtered = [];
+      for (let i = 0; i < (localTopics || []).length; i++) {
+        const t = localTopics[i];
+        if (filter === "urp" && t.underReplicatedPartitions <= 0 && t.offlinePartitions <= 0) continue;
+        if (filter === "az" && t.isAzBalanced) continue;
+        if (filter === "unused" && t.usageStatus === "ACTIVE" && !t.writeStalenessTag) continue;
+        if (filter === "stale30d" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 30)) continue;
+        if (filter === "stale6m" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 180)) continue;
+        if (filter === "stale1y" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 365)) continue;
+        if (filter === "waste" && t.wasteFlags.length === 0) continue;
+        if (lowerNeedle && !t._nameLower.includes(lowerNeedle)) continue;
+        filtered.push(t);
+      }
+
+      const total = filtered.length;
+      const pageSize = state.topicPageSize;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      if (state.topicPage > totalPages) state.topicPage = totalPages;
+      if (state.topicPage < 1) state.topicPage = 1;
+      const startIdx = (state.topicPage - 1) * pageSize;
+      renderTopicsPageData(filtered.slice(startIdx, startIdx + pageSize), total, state.topicPage, pageSize, totalPages, needle);
+    }
+
+    // Single delegated click listener on tbody — lazily fetches full partition details in LIVE mode
+    tbody.addEventListener("click", async (e) => {
       const row = e.target.closest("tr[data-topic-name]");
       if (!row) return;
-      const topic = topicByName.get(row.dataset.topicName);
-      if (topic) openTopicDrawer(snap, topic);
+      const topicName = row.dataset.topicName;
+      const cached = topicByName.get(topicName);
+      if (state.mode === "LIVE" && (!cached || !cached.partitions || cached.partitions.length === 0)) {
+        openDrawer(`TOPIC AUDIT · ${snap.summary.name}`, topicName, `<div class="loading-state-panel"><span class="spinner"></span><div class="muted">Loading partition placement from SQLite…</div></div>`);
+        try {
+          const res = await fetch(`/api/clusters/${encodeURIComponent(snap.summary.id)}/topics/${encodeURIComponent(topicName)}`, { cache: "no-store" });
+          if (res.ok) {
+            const fullTopic = await res.json();
+            topicByName.set(topicName, fullTopic);
+            openTopicDrawer(snap, fullTopic);
+            return;
+          }
+        } catch {
+          // fall back to cached summary
+        }
+      }
+      if (cached) openTopicDrawer(snap, cached);
     });
 
     // 300ms debounce so typing multi-character topic names stays instant even at 5,000+ topics
@@ -1251,22 +1681,14 @@
     updateTopicsTable();
   }
 
-  // Tab 4: Waste & Optimization Advisor (paginated for large topic counts)
+  // Tab 4: Waste & Optimization Advisor (SQLite server-side paging in LIVE mode, paginated in DEMO mode)
   function renderWasteTab(snap) {
     delete els.workspace.dataset.topicsMountKey;
     const s = snap.summary;
-    const filtered = snap.recommendations.filter((r) => state.recFilter === "all" || r.category === state.recFilter);
-    const total = filtered.length;
-    const pageSize = state.recPageSize;
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    if (state.recPage > totalPages) state.recPage = totalPages;
-    if (state.recPage < 1) state.recPage = 1;
-    const startIdx = (state.recPage - 1) * pageSize;
-    const endIdx = Math.min(total, startIdx + pageSize);
-    const pageSlice = filtered.slice(startIdx, endIdx);
+    const totalAllRecs = s.recommendationCount ?? (snap.recommendations ? snap.recommendations.length : 0);
 
     const categories = [
-      ["all", `All (${snap.recommendations.length.toLocaleString()})`],
+      ["all", `All (${totalAllRecs.toLocaleString()})`],
       ["UNUSED_TOPIC", "Unused Topics"],
       ["AZ_IMBALANCE", "AZ Spread"],
       ["DISK_SKEW", "Disk Skew"],
@@ -1300,50 +1722,91 @@
 
       <div class="panel">
         <div class="toolbar">
-          <div class="filter-chips">
+          <div class="filter-chips" id="rec-filter-chips">
             ${categories
               .map(([k, label]) => `<button class="chip ${state.recFilter === k ? "active" : ""}" data-rfilter="${k}" type="button">${label}</button>`)
               .join("")}
           </div>
         </div>
 
-        <div class="rec-list">
-          ${
-            pageSlice.length
-              ? pageSlice.map((r) => renderRecCardHtml(r, false)).join("")
-              : `<div class="muted" style="text-align:center;padding:24px">No recommendations in this category.</div>`
-          }
-        </div>
-
-        ${
-          total > pageSize
-            ? `<div class="pagination-bar">
-                 <span class="mono">Showing ${(startIdx + 1).toLocaleString()}–${endIdx.toLocaleString()} of ${total.toLocaleString()} recommendations</span>
-                 <div class="pagination-controls">
-                   <button id="rec-page-prev" class="btn btn-secondary btn-sm" type="button" ${state.recPage <= 1 ? "disabled" : ""}>← Prev</button>
-                   <span class="mono">Page ${state.recPage} / ${totalPages}</span>
-                   <button id="rec-page-next" class="btn btn-secondary btn-sm" type="button" ${state.recPage >= totalPages ? "disabled" : ""}>Next →</button>
-                 </div>
-               </div>`
-            : ""
-        }
+        <div id="rec-list-container" class="rec-list"></div>
+        <div id="rec-pagination-bar"></div>
       </div>
     `;
 
-    els.workspace.querySelectorAll("[data-rfilter]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        state.recFilter = btn.dataset.rfilter;
-        state.recPage = 1;
-        renderWasteTab(snap);
+    const listEl = document.getElementById("rec-list-container");
+    const pagEl = document.getElementById("rec-pagination-bar");
+    const chipsEl = document.getElementById("rec-filter-chips");
+
+    function renderRecsPage(pageSlice, total, page, pageSize, totalPages) {
+      const startIdx = (page - 1) * pageSize;
+      const endIdx = Math.min(total, startIdx + pageSize);
+      listEl.innerHTML = pageSlice.length
+        ? pageSlice.map((r) => renderRecCardHtml(r, false)).join("")
+        : `<div class="muted" style="text-align:center;padding:24px">No recommendations in this category.</div>`;
+      bindRecCardButtons(pageSlice);
+
+      pagEl.innerHTML =
+        total > pageSize
+          ? `<div class="pagination-bar">
+               <span class="mono">Showing ${(startIdx + 1).toLocaleString()}–${endIdx.toLocaleString()} of ${total.toLocaleString()} recommendations</span>
+               <div class="pagination-controls">
+                 <button id="rec-page-prev" class="btn btn-secondary btn-sm" type="button" ${page <= 1 ? "disabled" : ""}>← Prev</button>
+                 <span class="mono">Page ${page} / ${totalPages}</span>
+                 <button id="rec-page-next" class="btn btn-secondary btn-sm" type="button" ${page >= totalPages ? "disabled" : ""}>Next →</button>
+               </div>
+             </div>`
+          : "";
+
+      document.getElementById("rec-page-prev")?.addEventListener("click", () => {
+        if (state.recPage > 1) { state.recPage--; loadRecs(); }
       });
+      document.getElementById("rec-page-next")?.addEventListener("click", () => {
+        if (state.recPage < totalPages) { state.recPage++; loadRecs(); }
+      });
+    }
+
+    async function loadRecs() {
+      if (state.mode === "LIVE" && !Array.isArray(snap.recommendations)) {
+        listEl.innerHTML = `<div class="muted" style="text-align:center;padding:20px">Loading recommendations…</div>`;
+        const params = new URLSearchParams();
+        params.set("page", String(state.recPage));
+        params.set("pageSize", String(state.recPageSize));
+        if (state.recFilter !== "all") params.set("category", state.recFilter);
+        try {
+          const res = await fetch(`/api/clusters/${encodeURIComponent(s.id)}/recommendations?${params.toString()}`, { cache: "no-store" });
+          if (res.ok) {
+            const p = await res.json();
+            state.recPage = p.page;
+            renderRecsPage(p.items, p.total, p.page, p.pageSize, p.totalPages);
+          }
+        } catch {
+          listEl.innerHTML = `<div class="muted" style="text-align:center;padding:20px">Failed loading recommendations.</div>`;
+        }
+        return;
+      }
+
+      const localRecs = snap.recommendations || [];
+      const filtered = localRecs.filter((r) => state.recFilter === "all" || r.category === state.recFilter);
+      const total = filtered.length;
+      const pageSize = state.recPageSize;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      if (state.recPage > totalPages) state.recPage = totalPages;
+      if (state.recPage < 1) state.recPage = 1;
+      const startIdx = (state.recPage - 1) * pageSize;
+      renderRecsPage(filtered.slice(startIdx, startIdx + pageSize), total, state.recPage, pageSize, totalPages);
+    }
+
+    chipsEl.addEventListener("click", (e) => {
+      const btn = e.target.closest("button[data-rfilter]");
+      if (!btn) return;
+      state.recFilter = btn.dataset.rfilter;
+      state.recPage = 1;
+      chipsEl.querySelectorAll(".chip").forEach((c) => c.classList.toggle("active", c === btn));
+      loadRecs();
     });
-    document.getElementById("rec-page-prev")?.addEventListener("click", () => {
-      if (state.recPage > 1) { state.recPage--; renderWasteTab(snap); }
-    });
-    document.getElementById("rec-page-next")?.addEventListener("click", () => {
-      if (state.recPage < totalPages) { state.recPage++; renderWasteTab(snap); }
-    });
-    bindRecCardButtons(pageSlice);
+
+    loadRecs();
   }
 
   function renderRecCardHtml(r, showCluster) {
@@ -1580,11 +2043,29 @@
     document.getElementById("dl-topic-az")?.addEventListener("click", () => downloadFile(fileName, azPlanJson));
   }
 
-  function openBrokerDrawer(snap, broker) {
-    const plan = window.QuorumLensMock.planDiskRebalance(broker, snap.brokers, snap.topics);
+  async function openBrokerDrawer(snap, broker) {
     const fileName = `rebalance-disk-broker-${broker.id}.json`;
     const bs = snap.summary.bootstrapServers.split(",")[0];
-    const projectedPct = ((plan.projectedBytesByBroker[broker.id] / Math.max(1, broker.diskCapacityBytes)) * 100).toFixed(1);
+    let planJson = null;
+    let projectedLine = "";
+
+    if (Array.isArray(snap.topics) && snap.topics.length > 0) {
+      const plan = window.QuorumLensMock.planDiskRebalance(broker, snap.brokers, snap.topics);
+      planJson = plan.json;
+      const projectedPct = ((plan.projectedBytesByBroker[broker.id] / Math.max(1, broker.diskCapacityBytes)) * 100).toFixed(1);
+      projectedLine = `${projectedPct}% (-${formatBytes(plan.bytesMoved)})`;
+    } else if (state.mode === "LIVE") {
+      try {
+        const res = await fetch(`/api/clusters/${encodeURIComponent(snap.summary.id)}/reassignment-plan?type=disk-balance&brokerId=${broker.id}`, { cache: "no-store" });
+        if (res.ok) {
+          const data = await res.json();
+          planJson = data.planJson;
+        }
+      } catch {
+        planJson = null;
+      }
+      projectedLine = "Computed from SQLite";
+    }
 
     openDrawer(
       `BROKER DISK INSPECTOR · ${snap.summary.name}`,
@@ -1594,7 +2075,7 @@
           <div class="kv-box"><div class="kv-box-label">Disk Used</div><div class="kv-box-val">${formatBytes(broker.diskUsedBytes)} (${broker.diskUsagePct}%)</div></div>
           <div class="kv-box"><div class="kv-box-label">Skew vs Mean</div><div class="kv-box-val">${broker.skewRatioVsMean}x</div></div>
           <div class="kv-box"><div class="kv-box-label">Replicas / Leaders</div><div class="kv-box-val">${broker.partitionCount} / ${broker.leaderCount}</div></div>
-          <div class="kv-box"><div class="kv-box-label">Projected After Rebalance</div><div class="kv-box-val text-ok">${projectedPct}% (-${formatBytes(plan.bytesMoved)})</div></div>
+          <div class="kv-box"><div class="kv-box-label">Rebalance Plan</div><div class="kv-box-val text-ok">${esc(projectedLine || "Ready")}</div></div>
         </div>
 
         <div class="drawer-section-title">Log Directories</div>
@@ -1634,26 +2115,34 @@
           </table>
         </div>
 
-        <div class="drawer-section-title">AZ-Safe Disk Rebalance Plan (${esc(fileName)})</div>
-        <div class="code-block-wrap">
-          <div class="code-block-header">
-            <span class="mono">Offloads ${formatBytes(plan.bytesMoved)} to cooler brokers</span>
-            <div style="display:flex;gap:6px">
-              <button class="btn btn-secondary btn-sm" id="copy-broker-plan" type="button">Copy JSON</button>
-              <button class="btn btn-primary btn-sm" id="dl-broker-plan" type="button">Download .json</button>
+        ${
+          planJson
+            ? `
+          <div class="drawer-section-title">AZ-Safe Disk Rebalance Plan (${esc(fileName)})</div>
+          <div class="code-block-wrap">
+            <div class="code-block-header">
+              <span class="mono">${esc(fileName)}</span>
+              <div style="display:flex;gap:6px">
+                <button class="btn btn-secondary btn-sm" id="copy-broker-plan" type="button">Copy JSON</button>
+                <button class="btn btn-primary btn-sm" id="dl-broker-plan" type="button">Download .json</button>
+              </div>
             </div>
+            <pre class="code-block">${esc(planJson)}</pre>
           </div>
-          <pre class="code-block">${esc(plan.json)}</pre>
-        </div>
-        <div class="code-block-wrap">
-          <div class="code-block-header"><span>Throttled CLI Execution</span></div>
-          <pre class="code-block">kafka-reassign-partitions.sh --bootstrap-server ${esc(bs)} --reassignment-json-file ${esc(fileName)} --throttle 50000000 --execute</pre>
-        </div>
+          <div class="code-block-wrap">
+            <div class="code-block-header"><span>Throttled CLI Execution</span></div>
+            <pre class="code-block">kafka-reassign-partitions.sh --bootstrap-server ${esc(bs)} --reassignment-json-file ${esc(fileName)} --throttle 50000000 --execute</pre>
+          </div>
+        `
+            : `<div class="muted">No rebalance moves needed for this broker.</div>`
+        }
       `
     );
 
-    document.getElementById("copy-broker-plan")?.addEventListener("click", () => copyText(plan.json, "Copied disk rebalance JSON"));
-    document.getElementById("dl-broker-plan")?.addEventListener("click", () => downloadFile(fileName, plan.json));
+    if (planJson) {
+      document.getElementById("copy-broker-plan")?.addEventListener("click", () => copyText(planJson, "Copied disk rebalance JSON"));
+      document.getElementById("dl-broker-plan")?.addEventListener("click", () => downloadFile(fileName, planJson));
+    }
   }
 
   // Event Bindings
@@ -1719,10 +2208,21 @@
     showToast("Refresh started in background");
   });
 
-  els.btnExportReport.addEventListener("click", () => {
-    const payload = state.activeView === "fleet" ? state.overview : state.snapshots[state.activeView];
-    const name = state.activeView === "fleet" ? "quorumlens-fleet-report.json" : `quorumlens-${state.activeView}.json`;
-    downloadFile(name, JSON.stringify(payload, null, 2));
+  els.btnExportReport.addEventListener("click", async () => {
+    if (state.activeView === "fleet") {
+      downloadFile("quorumlens-fleet-report.json", JSON.stringify(state.overview, null, 2));
+      return;
+    }
+    let payload = state.snapshots[state.activeView];
+    if (state.mode === "LIVE") {
+      try {
+        const res = await fetch(`/api/clusters/${encodeURIComponent(state.activeView)}`, { cache: "no-store" });
+        if (res.ok) payload = await res.json();
+      } catch {
+        // fall back to detail view
+      }
+    }
+    downloadFile(`quorumlens-${state.activeView}.json`, JSON.stringify(payload, null, 2));
   });
 
   els.drawerClose.addEventListener("click", closeDrawer);

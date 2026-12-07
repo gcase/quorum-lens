@@ -88,6 +88,96 @@ data class ClusterSnapshot(
     val diskStats: ClusterDiskStats
 )
 
+/**
+ * Lightweight cluster detail response that omits bulk topic/partition arrays
+ * so 5,000+ topic clusters load instantaneously while Topics & Waste tabs paginate server-side.
+ */
+data class ClusterDetailView(
+    val summary: ClusterSummary,
+    val quorum: QuorumState,
+    val brokers: List<BrokerAudit>,
+    val diskStats: ClusterDiskStats,
+    val topTopicsBySize: List<TopicAudit>,
+    val topRecommendations: List<Recommendation>,
+    val topicFacets: TopicFacets,
+    val history: List<ClusterHistoryPoint>,
+    val brokerHistory: Map<Int, List<BrokerDiskHistoryPoint>>
+)
+
+data class TopicFacets(
+    val total: Int,
+    val urpOrOffline: Int,
+    val azImbalanced: Int,
+    val unusedOrStale: Int,
+    val stale30d: Int,
+    val stale6m: Int,
+    val stale1y: Int,
+    val hasWasteFlags: Int
+)
+
+data class PageResponse<T>(
+    val items: List<T>,
+    val total: Int,
+    val page: Int,
+    val pageSize: Int,
+    val totalPages: Int
+)
+
+data class CrossClusterTopicHit(
+    val clusterId: String,
+    val clusterName: String,
+    val environment: Environment,
+    val region: String,
+    val topicName: String,
+    val partitionCount: Int,
+    val replicationFactor: Int,
+    val usageStatus: TopicUsageStatus,
+    val totalSizeBytes: Long,
+    val lastWrittenAt: Instant?,
+    val daysSinceLastWrite: Long?,
+    val writeStalenessTag: String?,
+    val underReplicatedPartitions: Int,
+    val isAzBalanced: Boolean
+)
+
+data class ClusterHistoryPoint(
+    val clusterId: String,
+    val recordedAt: Instant,
+    val health: HealthStatus,
+    val quorumStatus: QuorumStatus,
+    val maxVoterLag: Long,
+    val brokerCount: Int,
+    val topicCount: Int,
+    val partitionCount: Int,
+    val urpCount: Int,
+    val offlinePartitionCount: Int,
+    val azViolationCount: Int,
+    val hotBrokerCount: Int,
+    val unusedTopicCount: Int,
+    val totalStorageBytes: Long,
+    val reclaimableBytes: Long,
+    val estimatedMonthlySavingsUsd: Double,
+    val maxBrokerDiskPct: Double,
+    val avgBrokerDiskPct: Double,
+    val diskSkewRatio: Double
+)
+
+data class BrokerDiskHistoryPoint(
+    val clusterId: String,
+    val brokerId: Int,
+    val recordedAt: Instant,
+    val diskUsedBytes: Long,
+    val diskUsagePct: Double,
+    val partitionCount: Int,
+    val leaderCount: Int
+)
+
+data class ClusterHistoryResponse(
+    val clusterId: String,
+    val points: List<ClusterHistoryPoint>,
+    val brokerHistory: Map<Int, List<BrokerDiskHistoryPoint>>
+)
+
 data class ZooKeeperNodeStatus(
     val host: String,
     val port: Int,

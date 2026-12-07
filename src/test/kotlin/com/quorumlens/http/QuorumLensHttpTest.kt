@@ -24,7 +24,10 @@ class QuorumLensHttpTest {
 
     @BeforeEach
     fun setUp() {
-        registry = ClusterRegistry(DemoClusters.allInspectors(simulateLatency = false))
+        registry = ClusterRegistry(
+            inspectors = DemoClusters.allInspectors(simulateLatency = false),
+            seedDemoHistory = true
+        )
         registry.awaitAllReady()
         app = QuorumLensApp.create(registry, modeLabel = "DEMO")
     }
@@ -85,6 +88,35 @@ class QuorumLensHttpTest {
         val stale1yRes = app(Request(GET, "/api/clusters/prod-us-west-billing/topics?stale=1y"))
         assertEquals(OK, stale1yRes.status)
         assertTrue(stale1yRes.bodyString().contains("billing.legacy.exports.2024"))
+
+        // Server-side paginated topics + lazy topic detail
+        val paged = app(Request(GET, "/api/clusters/prod-us-east-orders/topics?page=1&pageSize=2"))
+        assertEquals(OK, paged.status)
+        assertTrue(paged.bodyString().contains("\"pageSize\":2"))
+        assertTrue(paged.bodyString().contains("\"totalPages\":3"))
+
+        val singleTopic = app(Request(GET, "/api/clusters/prod-us-east-orders/topics/clickstream.raw.ingested"))
+        assertEquals(OK, singleTopic.status)
+        assertTrue(singleTopic.bodyString().contains("\"partitions\":["))
+    }
+
+    @Test
+    fun `cluster detail, history, and cross-cluster topic search endpoints return SQLite-backed results`() {
+        val detail = app(Request(GET, "/api/clusters/prod-us-east-orders/detail?hours=168"))
+        assertEquals(OK, detail.status)
+        val detailBody = detail.bodyString()
+        assertTrue(detailBody.contains("\"topicFacets\""))
+        assertTrue(detailBody.contains("\"history\":["))
+
+        val history = app(Request(GET, "/api/clusters/prod-us-east-orders/history?hours=168"))
+        assertEquals(OK, history.status)
+        assertTrue(history.bodyString().contains("\"totalStorageBytes\""))
+        assertTrue(history.bodyString().contains("\"reclaimableBytes\""))
+
+        val globalSearch = app(Request(GET, "/api/topics/search?q=billing"))
+        assertEquals(OK, globalSearch.status)
+        assertTrue(globalSearch.bodyString().contains("billing.legacy.exports.2024"))
+        assertTrue(globalSearch.bodyString().contains("prod-us-west-billing"))
     }
 
     @Test

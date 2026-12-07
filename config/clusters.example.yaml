@@ -17,6 +17,10 @@ analysis:
   cacheTtlSeconds: 60
   # Max clusters inspected in parallel during startup and fleet refreshes
   maxConcurrentInspections: 5
+  # Local SQLite database path (WAL mode; ephemeral on redeploy unless mounted to a persistent volume)
+  dbPath: data/quorumlens.db
+  # Days of cluster_history and broker_disk_history snapshots to retain
+  historyRetentionDays: 30
 
 clusters:
   - id: local-kraft-sandbox

@@ -1377,39 +1377,106 @@
         ? "DEGRADED"
         : "HEALTHY";
 
-    return {
-      summary: {
-        id: raw.clusterId,
-        name: raw.clusterName,
-        environment: raw.environment,
-        region: raw.region,
-        bootstrapServers: raw.bootstrapServers,
+    const summaryObj = {
+      id: raw.clusterId,
+      name: raw.clusterName,
+      environment: raw.environment,
+      region: raw.region,
+      bootstrapServers: raw.bootstrapServers,
+      health,
+      quorumStatus: raw.quorum.status,
+      metadataMode: raw.quorum.mode || "KRAFT",
+      brokerCount: brokers.length,
+      availabilityZones: allAzs,
+      topicCount: topics.length,
+      partitionCount: topics.reduce((a, t) => a + t.partitionCount, 0),
+      underReplicatedPartitions: totalUrps,
+      offlinePartitions: totalOffline,
+      azViolationCount,
+      hotBrokerCount: diskStats.hotBrokers.length,
+      unusedTopicCount,
+      maxBrokerDiskPct: diskStats.maxUsagePct,
+      totalStorageBytes: totalUsedBytes,
+      reclaimableBytes,
+      estimatedMonthlySavingsUsd,
+      recommendationCount: recs.length,
+      fetchedAt: raw.fetchedAt,
+      loadState: "READY",
+      refreshing: false
+    };
+
+    const topicFacets = {
+      total: topics.length,
+      urpOrOffline: topics.filter((t) => t.underReplicatedPartitions > 0 || t.offlinePartitions > 0).length,
+      azImbalanced: topics.filter((t) => !t.isAzBalanced).length,
+      unusedOrStale: topics.filter((t) => t.usageStatus !== "ACTIVE" || t.writeStalenessTag != null).length,
+      stale30d: topics.filter((t) => t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 30).length,
+      stale6m: topics.filter((t) => t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 180).length,
+      stale1y: topics.filter((t) => t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 365).length,
+      hasWasteFlags: topics.filter((t) => t.wasteFlags.length > 0).length
+    };
+
+    // Build realistic 7-day history (15 points, 12h interval) matching Kotlin ClusterHistoryPoint / BrokerDiskHistoryPoint
+    const nowMs = Date.parse(raw.fetchedAt) || Date.now();
+    const history = [];
+    const brokerHistory = {};
+    brokers.forEach((b) => { brokerHistory[b.id] = []; });
+
+    const steps = 14;
+    for (let i = steps; i >= 0; i--) {
+      const tsIso = new Date(nowMs - i * 12 * 3_600_000).toISOString();
+      const progress = (steps - i) / steps;
+      const storageFactor = i === 0 ? 1.0 : 0.84 + 0.16 * progress + (i % 3 === 0 ? 0.012 : -0.006);
+      const wasteFactor = i === 0 ? 1.0 : 0.72 + 0.28 * progress + (i % 4 === 0 ? 0.015 : 0);
+      const hTotal = Math.max(0, Math.round(totalUsedBytes * storageFactor));
+      const hReclaim = Math.min(hTotal, Math.max(0, Math.round(reclaimableBytes * wasteFactor)));
+      history.push({
+        clusterId: raw.clusterId,
+        recordedAt: tsIso,
         health,
         quorumStatus: raw.quorum.status,
-        metadataMode: raw.quorum.mode || "KRAFT",
+        maxVoterLag: raw.quorum.maxVoterLag || 0,
         brokerCount: brokers.length,
-        availabilityZones: allAzs,
         topicCount: topics.length,
-        partitionCount: topics.reduce((a, t) => a + t.partitionCount, 0),
-        underReplicatedPartitions: totalUrps,
-        offlinePartitions: totalOffline,
+        partitionCount: summaryObj.partitionCount,
+        urpCount: i === 0 ? totalUrps : (i % 5 === 0 ? totalUrps : Math.max(0, totalUrps - 1)),
+        offlinePartitionCount: totalOffline,
         azViolationCount,
         hotBrokerCount: diskStats.hotBrokers.length,
         unusedTopicCount,
-        maxBrokerDiskPct: diskStats.maxUsagePct,
-        totalStorageBytes: totalUsedBytes,
-        reclaimableBytes,
-        estimatedMonthlySavingsUsd,
-        recommendationCount: recs.length,
-        fetchedAt: raw.fetchedAt,
-        loadState: "READY",
-        refreshing: false
-      },
+        totalStorageBytes: hTotal,
+        reclaimableBytes: hReclaim,
+        estimatedMonthlySavingsUsd: round2(estimatedMonthlySavingsUsd * wasteFactor),
+        maxBrokerDiskPct: round2(diskStats.maxUsagePct * storageFactor),
+        avgBrokerDiskPct: round2(diskStats.avgUsagePct * storageFactor),
+        diskSkewRatio: diskStats.skewRatioMaxToMean
+      });
+      brokers.forEach((b) => {
+        const bf = i === 0 ? 1.0 : 0.84 + 0.16 * progress;
+        brokerHistory[b.id].push({
+          clusterId: raw.clusterId,
+          brokerId: b.id,
+          recordedAt: tsIso,
+          diskUsedBytes: Math.max(0, Math.round(b.diskUsedBytes * bf)),
+          diskUsagePct: round2(b.diskUsagePct * bf),
+          partitionCount: b.partitionCount,
+          leaderCount: b.leaderCount
+        });
+      });
+    }
+
+    return {
+      summary: summaryObj,
       quorum: raw.quorum,
       brokers,
       topics,
       recommendations: recs,
-      diskStats
+      diskStats,
+      topTopicsBySize: topics.slice(0, 7),
+      topRecommendations: recs.slice(0, 5),
+      topicFacets,
+      history,
+      brokerHistory
     };
   }
 

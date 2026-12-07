@@ -51,13 +51,14 @@ data class HealthResponse(
     val mode: String,
     val readOnly: Boolean,
     val clusters: Int,
-    val maxConcurrentInspections: Int
+    val maxConcurrentInspections: Int,
+    val persistence: String = "sqlite"
 )
 data class ReassignmentResponse(val clusterId: String, val type: String, val target: String, val fileName: String, val planJson: String)
 
 /**
  * Pure http4k Server-as-a-Function router for QuorumLens.
- * Serves both the read-only JSON API under /api/ and the static Web UI from classpath:/public.
+ * Serves both the read-only SQLite-backed JSON API under /api/ and the static Web UI from classpath:/public.
  */
 object QuorumLensApp {
     private val logger = LoggerFactory.getLogger(javaClass)
@@ -88,6 +89,12 @@ object QuorumLensApp {
                 jsonOk(registry.getFleetOverview(forceRefresh = true))
             },
 
+            "/api/topics/search" bind GET to { req ->
+                val q = req.query("q")?.trim().orEmpty()
+                val limit = req.query("limit")?.toIntOrNull() ?: 50
+                jsonOk(registry.searchTopicsAcrossClusters(q, limit))
+            },
+
             "/api/clusters" bind GET to { req ->
                 val refresh = req.query("refresh").equals("true", ignoreCase = true)
                 val search = req.query("search")
@@ -101,74 +108,115 @@ object QuorumLensApp {
                 if (snapshot == null) notFound("Cluster '$id' not found") else jsonOk(snapshot)
             },
 
+            "/api/clusters/{clusterId}/detail" bind GET to { req ->
+                val id = req.path("clusterId").orEmpty()
+                val hours = req.query("hours")?.toIntOrNull() ?: 168
+                val wait = req.query("wait").equals("true", ignoreCase = true)
+                val detail = registry.getClusterDetail(id, historyHours = hours, wait = wait)
+                if (detail == null) notFound("Cluster '$id' not found") else jsonOk(detail)
+            },
+
+            "/api/clusters/{clusterId}/history" bind GET to { req ->
+                val id = req.path("clusterId").orEmpty()
+                val hours = req.query("hours")?.toIntOrNull() ?: 168
+                val history = registry.getClusterHistory(id, hours)
+                if (history == null) notFound("Cluster '$id' not found") else jsonOk(history)
+            },
+
             "/api/clusters/{clusterId}/refresh" bind POST to { req ->
                 val id = req.path("clusterId").orEmpty()
                 val wait = req.query("wait").equals("true", ignoreCase = true)
-                val snapshot = registry.getSnapshot(id, forceRefresh = true, wait = wait)
-                if (snapshot == null) notFound("Cluster '$id' not found") else jsonOk(snapshot)
+                val detail = registry.getClusterDetail(id, forceRefresh = true, wait = wait)
+                if (detail == null) notFound("Cluster '$id' not found") else jsonOk(detail)
             },
 
             "/api/clusters/{clusterId}/quorum" bind GET to { req ->
                 val id = req.path("clusterId").orEmpty()
-                val snapshot = registry.getSnapshot(id)
-                if (snapshot == null) notFound("Cluster '$id' not found") else jsonOk(snapshot.quorum)
+                val detail = registry.getClusterDetail(id)
+                if (detail == null) notFound("Cluster '$id' not found") else jsonOk(detail.quorum)
             },
 
             "/api/clusters/{clusterId}/brokers" bind GET to { req ->
                 val id = req.path("clusterId").orEmpty()
-                val snapshot = registry.getSnapshot(id)
-                if (snapshot == null) notFound("Cluster '$id' not found") else jsonOk(
-                    mapOf("diskStats" to snapshot.diskStats, "brokers" to snapshot.brokers)
+                val detail = registry.getClusterDetail(id)
+                if (detail == null) notFound("Cluster '$id' not found") else jsonOk(
+                    mapOf(
+                        "diskStats" to detail.diskStats,
+                        "brokers" to detail.brokers,
+                        "brokerHistory" to detail.brokerHistory
+                    )
                 )
             },
 
             "/api/clusters/{clusterId}/topics" bind GET to { req ->
                 val id = req.path("clusterId").orEmpty()
-                val snapshot = registry.getSnapshot(id)
-                if (snapshot == null) {
+                val search = req.query("search")?.trim()
+                val statusFilter = req.query("status")?.uppercase()?.let { s ->
+                    runCatching { TopicUsageStatus.valueOf(s) }.getOrNull()
+                }
+                val urpOnly = req.query("urpOnly").equals("true", ignoreCase = true)
+                val azIssueOnly = req.query("azIssue").equals("true", ignoreCase = true)
+                val unusedOrStaleOnly = req.query("unusedOrStale").equals("true", ignoreCase = true)
+                val wasteOnly = req.query("wasteOnly").equals("true", ignoreCase = true)
+                val staleMinDays: Long? = when (req.query("stale")?.lowercase()) {
+                    "30d" -> 30L
+                    "6m", "180d" -> 180L
+                    "1y", "365d" -> 365L
+                    else -> null
+                }
+                val paginated = req.query("page") != null || req.query("pageSize") != null
+                val page = req.query("page")?.toIntOrNull() ?: 1
+                val pageSize = req.query("pageSize")?.toIntOrNull() ?: if (paginated) 100 else 500
+
+                val result = registry.queryTopics(
+                    clusterId = id,
+                    search = search,
+                    status = statusFilter,
+                    urpOnly = urpOnly,
+                    azIssueOnly = azIssueOnly,
+                    unusedOrStaleOnly = unusedOrStaleOnly,
+                    wasteOnly = wasteOnly,
+                    staleMinDays = staleMinDays,
+                    page = page,
+                    pageSize = pageSize
+                )
+                if (result == null) {
                     notFound("Cluster '$id' not found")
                 } else {
-                    val search = req.query("search")?.trim()?.lowercase()
-                    val statusFilter = req.query("status")?.uppercase()?.let { s ->
-                        runCatching { TopicUsageStatus.valueOf(s) }.getOrNull()
-                    }
-                    val urpOnly = req.query("urpOnly").equals("true", ignoreCase = true)
-                    val azIssueOnly = req.query("azIssue").equals("true", ignoreCase = true)
-                    val staleMinDays: Long? = when (req.query("stale")?.lowercase()) {
-                        "30d" -> 30L
-                        "6m", "180d" -> 180L
-                        "1y", "365d" -> 365L
-                        else -> null
-                    }
-
-                    val filtered = snapshot.topics.filter { t ->
-                        (search.isNullOrEmpty() || t.name.lowercase().contains(search)) &&
-                            (statusFilter == null || t.usageStatus == statusFilter) &&
-                            (!urpOnly || t.underReplicatedPartitions > 0 || t.offlinePartitions > 0) &&
-                            (!azIssueOnly || !t.isAzBalanced) &&
-                            (staleMinDays == null || (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= staleMinDays))
-                    }
-                    jsonOk(filtered)
+                    jsonOk(if (paginated) result else result.items)
                 }
+            },
+
+            "/api/clusters/{clusterId}/topics/{topicName}" bind GET to { req ->
+                val id = req.path("clusterId").orEmpty()
+                val topicName = req.path("topicName").orEmpty()
+                val topic = registry.getTopicDetail(id, topicName)
+                if (topic == null) notFound("Topic '$topicName' not found in cluster '$id'") else jsonOk(topic)
             },
 
             "/api/clusters/{clusterId}/recommendations" bind GET to { req ->
                 val id = req.path("clusterId").orEmpty()
-                val snapshot = registry.getSnapshot(id)
-                if (snapshot == null) {
+                val categoryFilter = req.query("category")?.uppercase()?.let {
+                    runCatching { RecommendationCategory.valueOf(it) }.getOrNull()
+                }
+                val severityFilter = req.query("severity")?.uppercase()?.let {
+                    runCatching { Severity.valueOf(it) }.getOrNull()
+                }
+                val paginated = req.query("page") != null || req.query("pageSize") != null
+                val page = req.query("page")?.toIntOrNull() ?: 1
+                val pageSize = req.query("pageSize")?.toIntOrNull() ?: if (paginated) 50 else 500
+
+                val result = registry.queryRecommendations(
+                    clusterId = id,
+                    category = categoryFilter,
+                    severity = severityFilter,
+                    page = page,
+                    pageSize = pageSize
+                )
+                if (result == null) {
                     notFound("Cluster '$id' not found")
                 } else {
-                    val categoryFilter = req.query("category")?.uppercase()?.let {
-                        runCatching { RecommendationCategory.valueOf(it) }.getOrNull()
-                    }
-                    val severityFilter = req.query("severity")?.uppercase()?.let {
-                        runCatching { Severity.valueOf(it) }.getOrNull()
-                    }
-                    val filtered = snapshot.recommendations.filter { r ->
-                        (categoryFilter == null || r.category == categoryFilter) &&
-                            (severityFilter == null || r.severity == severityFilter)
-                    }
-                    jsonOk(filtered)
+                    jsonOk(if (paginated) result else result.items)
                 }
             },
 
@@ -198,15 +246,15 @@ object QuorumLensApp {
 
     private fun handleReassignmentPlan(req: Request, registry: ClusterRegistry): Response {
         val clusterId = req.path("clusterId").orEmpty()
-        val snapshot = registry.getSnapshot(clusterId) ?: return notFound("Cluster '$clusterId' not found")
         val type = req.query("type")?.lowercase() ?: return badRequest("Missing required query param 'type' (az-fix | disk-balance)")
 
         return when (type) {
             "az-fix" -> {
                 val topicName = req.query("topic") ?: return badRequest("Missing query param 'topic'")
-                val topic = snapshot.topics.find { it.name == topicName }
+                val detail = registry.getClusterDetail(clusterId) ?: return notFound("Cluster '$clusterId' not found")
+                val topic = registry.getTopicDetail(clusterId, topicName)
                     ?: return notFound("Topic '$topicName' not found in cluster '$clusterId'")
-                val planJson = ReassignmentPlanner.planAzSpread(topic, snapshot.brokers)
+                val planJson = ReassignmentPlanner.planAzSpread(topic, detail.brokers)
                 jsonOk(
                     ReassignmentResponse(
                         clusterId = clusterId,
@@ -220,6 +268,7 @@ object QuorumLensApp {
             "disk-balance" -> {
                 val brokerId = req.query("brokerId")?.toIntOrNull()
                     ?: return badRequest("Missing or invalid query param 'brokerId'")
+                val snapshot = registry.getSnapshot(clusterId) ?: return notFound("Cluster '$clusterId' not found")
                 val broker = snapshot.brokers.find { it.id == brokerId }
                     ?: return notFound("Broker '$brokerId' not found in cluster '$clusterId'")
                 val (planJson, _) = ReassignmentPlanner.planDiskRebalance(broker, snapshot.brokers, snapshot.topics)

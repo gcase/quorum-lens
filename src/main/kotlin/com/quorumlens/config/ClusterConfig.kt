@@ -14,7 +14,9 @@ data class AnalysisConfig(
     val overPartitionedMinPartitions: Int = 12,
     val overPartitionedMaxAvgPartitionMb: Double = 5.0,
     val cacheTtlSeconds: Long = 60,
-    val maxConcurrentInspections: Int = 5
+    val maxConcurrentInspections: Int = 5,
+    val dbPath: String = "data/quorumlens.db",
+    val historyRetentionDays: Int = 30
 )
 
 data class ClusterDefinition(

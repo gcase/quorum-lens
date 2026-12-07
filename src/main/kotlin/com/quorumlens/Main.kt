@@ -7,6 +7,7 @@ import com.quorumlens.kafka.ClusterInspector
 import com.quorumlens.kafka.DemoClusters
 import com.quorumlens.kafka.KafkaAdminClusterInspector
 import com.quorumlens.service.ClusterRegistry
+import com.quorumlens.storage.SqliteSnapshotRepository
 import org.http4k.server.Undertow
 import org.http4k.server.asServer
 import org.slf4j.LoggerFactory
@@ -28,7 +29,7 @@ fun main(args: Array<String>) {
     val configPath = parsed["config"] ?: System.getenv("QUORUMLENS_CONFIG")
     val forceDemo = parsed["demo"]?.equals("true", ignoreCase = true) == true
 
-    val (inspectors: List<ClusterInspector>, analysisConfig: AnalysisConfig, modeLabel: String) =
+    val (inspectors: List<ClusterInspector>, baseAnalysisConfig: AnalysisConfig, modeLabel: String) =
         if (!forceDemo && configPath != null && File(configPath).exists()) {
             val appConfig = ConfigLoader.load(configPath)
             logger.info("Loaded ${appConfig.clusters.size} Kafka cluster(s) from $configPath")
@@ -46,7 +47,20 @@ fun main(args: Array<String>) {
             Triple(DemoClusters.allInspectors(simulateLatency = true), AnalysisConfig(), "DEMO")
         }
 
-    val registry = ClusterRegistry(inspectors, analysisConfig)
+    val dbPath = parsed["db"] ?: System.getenv("QUORUMLENS_DB") ?: baseAnalysisConfig.dbPath
+    val analysisConfig = baseAnalysisConfig.copy(dbPath = dbPath)
+    val repository = SqliteSnapshotRepository(
+        dbPath = analysisConfig.dbPath,
+        historyRetentionDays = analysisConfig.historyRetentionDays
+    )
+
+    val registry = ClusterRegistry(
+        inspectors = inspectors,
+        analysisConfig = analysisConfig,
+        repository = repository,
+        eagerStart = true,
+        seedDemoHistory = (modeLabel == "DEMO")
+    )
     val app = QuorumLensApp.create(registry, modeLabel = modeLabel)
     val server = app.asServer(Undertow(port)).start()
 
@@ -56,5 +70,7 @@ fun main(args: Array<String>) {
         try { registry.close() } catch (_: Exception) {}
     })
 
-    logger.info("QuorumLens ($modeLabel, read-only, concurrency=${analysisConfig.maxConcurrentInspections}) listening on http://localhost:$port")
+    logger.info(
+        "QuorumLens ($modeLabel, read-only, concurrency=${analysisConfig.maxConcurrentInspections}, db=${analysisConfig.dbPath}) listening on http://localhost:$port"
+    )
 }

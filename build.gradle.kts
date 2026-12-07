@@ -24,6 +24,9 @@ dependencies {
     implementation(libs.jackson.dataformat.yaml)
     implementation(libs.jackson.datatype.jsr310)
 
+    // Local SQLite persistence (WAL mode)
+    implementation(libs.sqlite.jdbc)
+
     // Logging
     implementation(libs.slf4j.api)
     runtimeOnly(libs.logback.classic)
