@@ -683,7 +683,31 @@
       topics: devMlTopics
     };
 
-    return [
+    const DEMO_WRITE_AGE_DAYS = {
+      "orders.events.v2": 0,
+      "clickstream.raw.ingested": 0,
+      "inventory.reservations.v1": 0,
+      "orders.legacy.v1.deprecated": 215,
+      "promo.campaign.audit.2025": 47,
+      "shipping.carrier.rates": 39,
+      "payments.ledger.entries": 0,
+      "payments.webhooks.outbound": 0,
+      "payments.fx.quotes": 0,
+      "billing.invoices.generated": 0,
+      "billing.legacy.exports.2024": 412,
+      "search.catalog.updates": 0,
+      "search.suggestions.v1": 1,
+      "telemetry.app.spans": 0,
+      "ml.feature.snapshots": 198,
+      "loadtest.q3.replay.scratch": 385,
+      "notifications.email.dispatch": 0,
+      "notifications.sms.retry.old": 240,
+      "dev.orders.smoke": 2,
+      "ml.embeddings.training.v2": 62
+    };
+
+    const nowMs = Date.now();
+    const allClusters = [
       prodOrders,
       prodPayments,
       prodBilling,
@@ -693,6 +717,21 @@
       devSandbox,
       devMlPipelines
     ];
+
+    allClusters.forEach((c) => {
+      c.topics.forEach((t) => {
+        const ageDays = DEMO_WRITE_AGE_DAYS[t.name];
+        t.partitions.forEach((p) => {
+          if (p.latestOffset > p.earliestOffset && p.lastWrittenTimestampMs == null) {
+            const baseMs = (ageDays ?? 0) * DAY_MS;
+            const partOffsetMs = !ageDays ? (p.partition + 1) * 120_000 : p.partition * 3_600_000;
+            p.lastWrittenTimestampMs = nowMs - baseMs - partOffsetMs;
+          }
+        });
+      });
+    });
+
+    return allClusters;
   }
 
   function planAzSpread(topic, brokers) {
@@ -918,12 +957,27 @@
           isOffline,
           isPreferredLeaderImbalanced,
           isAzBalanced,
-          sizeBytes: sizeByTp[t.name + "::" + p.partition] || 0
+          sizeBytes: sizeByTp[t.name + "::" + p.partition] || 0,
+          lastWrittenAt: p.lastWrittenTimestampMs > 0 ? new Date(p.lastWrittenTimestampMs).toISOString() : null
         };
       });
 
       const totalSizeBytes = partitions.reduce((a, p) => a + p.sizeBytes, 0);
       const totalMessages = t.partitions.reduce((a, p) => a + Math.max(0, p.latestOffset - p.earliestOffset), 0);
+      const maxTs = t.partitions.reduce((mx, p) => (p.lastWrittenTimestampMs > mx ? p.lastWrittenTimestampMs : mx), 0);
+      const lastWrittenAt = maxTs > 0 ? new Date(maxTs).toISOString() : null;
+      const fetchedMs = Date.parse(raw.fetchedAt) || Date.now();
+      const daysSinceLastWrite = maxTs > 0 ? Math.max(0, Math.floor((fetchedMs - maxTs) / DAY_MS)) : null;
+      const writeStalenessTag =
+        daysSinceLastWrite == null
+          ? null
+          : daysSinceLastWrite >= 365
+          ? "STALE_1Y"
+          : daysSinceLastWrite >= 180
+          ? "STALE_6M"
+          : daysSinceLastWrite >= 30
+          ? "STALE_30D"
+          : null;
       const urpCount = partitions.filter((p) => p.isUnderReplicated).length;
       const offlineCount = partitions.filter((p) => p.isOffline).length;
       const prefImb = partitions.filter((p) => p.isPreferredLeaderImbalanced).length;
@@ -950,6 +1004,7 @@
       if (usageStatus === "UNUSED") wasteFlags.push("NO_CONSUMERS");
       if (usageStatus === "IDLE") wasteFlags.push("IDLE_CONSUMERS");
       if (usageStatus === "EMPTY") wasteFlags.push("EMPTY_TOPIC");
+      if (writeStalenessTag) wasteFlags.push(writeStalenessTag);
       if (!isAzBalanced && allAzs.length >= 2) wasteFlags.push("AZ_IMBALANCED");
 
       const retentionDays = t.retentionMs > 0 ? t.retentionMs / DAY_MS : -1;
@@ -988,6 +1043,9 @@
         azImbalancedPartitions: azImbParts,
         isAzBalanced,
         usageStatus,
+        lastWrittenAt,
+        daysSinceLastWrite,
+        writeStalenessTag,
         estimatedMonthlyCostUsd: estCost(totalSizeBytes),
         wasteFlags,
         partitions
@@ -1141,37 +1199,59 @@
       });
     });
 
-    topics.filter((t) => t.usageStatus !== "ACTIVE").forEach((t) => {
+    const staleHumanLabel = (tag) =>
+      tag === "STALE_1Y" ? "> 1 year" : tag === "STALE_6M" ? "> 6 months" : tag === "STALE_30D" ? "> 30 days" : null;
+
+    topics.filter((t) => t.usageStatus !== "ACTIVE" || t.writeStalenessTag != null).forEach((t) => {
       const reclaimable = t.totalSizeBytes;
       const savings = estCost(reclaimable);
-      const sev = reclaimable >= 100 * GB ? "HIGH" : reclaimable >= 10 * GB ? "MEDIUM" : "LOW";
+      const staleLabel = staleHumanLabel(t.writeStalenessTag);
+      const lastWrittenDate = t.lastWrittenAt ? t.lastWrittenAt.slice(0, 10) : "Never";
+      const sev =
+        reclaimable >= 100 * GB || (t.writeStalenessTag === "STALE_1Y" && reclaimable >= 10 * GB)
+          ? "HIGH"
+          : reclaimable >= 10 * GB || t.writeStalenessTag === "STALE_1Y" || t.writeStalenessTag === "STALE_6M"
+          ? "MEDIUM"
+          : "LOW";
+      const staleSuffix = staleLabel && t.daysSinceLastWrite != null ? ` — no writes in ${t.daysSinceLastWrite}d (${staleLabel})` : "";
       const title =
         t.usageStatus === "UNUSED"
-          ? `Unused topic '${t.name}' has zero consumer groups`
+          ? `Unused topic '${t.name}' has zero consumer groups${staleSuffix}`
           : t.usageStatus === "IDLE"
-          ? `Idle topic '${t.name}' has only inactive/empty consumer groups`
-          : `Empty topic '${t.name}' holds 0 messages (${t.partitionCount} partitions)`;
+          ? `Idle topic '${t.name}' has only inactive/empty consumer groups${staleSuffix}`
+          : t.usageStatus === "EMPTY"
+          ? `Empty topic '${t.name}' holds 0 messages (${t.partitionCount} partitions)`
+          : `Stale topic '${t.name}' has not been written to in ${t.daysSinceLastWrite}d (${staleLabel})`;
+      const summary =
+        t.usageStatus === "ACTIVE"
+          ? `Last written on ${lastWrittenDate} (${t.daysSinceLastWrite} days ago; ${staleLabel}). Consumes ${formatBytes(reclaimable)} across ${t.partitionCount} partitions (RF=${t.replicationFactor}). Although ${t.activeConsumerGroups} consumer group(s) remain subscribed, no new records have been produced recently.`
+          : `Status: ${t.usageStatus}.${t.lastWrittenAt ? ` Last written ${lastWrittenDate} (${t.daysSinceLastWrite}d ago).` : ""} Consumes ${formatBytes(reclaimable)} across ${t.partitionCount} partitions (RF=${t.replicationFactor}) with 0 active consumers. Verify no direct-assign Spark/Flink readers before shrinking retention or deleting.`;
+      const evidence = {
+        usageStatus: t.usageStatus,
+        lastWritten: lastWrittenDate,
+        activeConsumerGroups: String(t.activeConsumerGroups),
+        storageUsed: formatBytes(reclaimable),
+        storedMessages: String(t.totalMessages)
+      };
+      if (staleLabel && t.daysSinceLastWrite != null) {
+        evidence.staleWindow = `${staleLabel} (${t.daysSinceLastWrite}d)`;
+      }
       recs.push({
         id: nextId("unused"),
         clusterId: raw.clusterId,
         category: "UNUSED_TOPIC",
         severity: sev,
         title,
-        summary: `Consumes ${formatBytes(reclaimable)} across ${t.partitionCount} partitions (RF=${t.replicationFactor}) with 0 active consumers. Verify no direct-assign Spark/Flink readers before shrinking retention or deleting.`,
+        summary,
         affectedResource: t.name,
         reclaimableBytes: reclaimable,
         estimatedMonthlySavingsUsd: savings,
-        evidence: {
-          status: t.usageStatus,
-          activeGroups: String(t.activeConsumerGroups),
-          storage: formatBytes(reclaimable),
-          partitions: String(t.partitionCount)
-        },
+        evidence,
         remediation: {
           summary: "Soft-decommission by reducing retention.ms to 24h, monitor for alerts, then delete after owner sign-off.",
           dryRunCommands: [
             `kafka-topics.sh --bootstrap-server ${bs} --describe --topic ${t.name}`,
-            `kafka-get-offsets.sh --bootstrap-server ${bs} --topic ${t.name}`
+            `kafka-get-offsets.sh --bootstrap-server ${bs} --topic ${t.name} --time -3`
           ],
           executionCommands: [
             `# Step 1 (soft-decommission): trim retention to 24h`,
@@ -1286,7 +1366,7 @@
     const totalUrps = topics.reduce((a, t) => a + t.underReplicatedPartitions, 0);
     const totalOffline = topics.reduce((a, t) => a + t.offlinePartitions, 0);
     const azViolationCount = topics.filter((t) => !t.isAzBalanced && allAzs.length >= 2).length;
-    const unusedTopicCount = topics.filter((t) => t.usageStatus !== "ACTIVE").length;
+    const unusedTopicCount = topics.filter((t) => t.usageStatus !== "ACTIVE" || t.writeStalenessTag != null).length;
     const reclaimableBytes = Math.min(totalUsedBytes, recs.reduce((a, r) => a + r.reclaimableBytes, 0));
     const estimatedMonthlySavingsUsd = round2(recs.reduce((a, r) => a + r.estimatedMonthlySavingsUsd, 0));
 

@@ -178,7 +178,8 @@ data class PartitionAudit(
     val isOffline: Boolean,
     val isPreferredLeaderImbalanced: Boolean,
     val isAzBalanced: Boolean,
-    val sizeBytes: Long
+    val sizeBytes: Long,
+    val lastWrittenAt: Instant? = null
 )
 
 data class ConsumerGroupSummary(
@@ -212,6 +213,9 @@ data class TopicAudit(
     val azImbalancedPartitions: Int,
     val isAzBalanced: Boolean,
     val usageStatus: TopicUsageStatus,
+    val lastWrittenAt: Instant? = null,
+    val daysSinceLastWrite: Long? = null,
+    val writeStalenessTag: String? = null, // "STALE_30D" | "STALE_6M" | "STALE_1Y" | null
     val estimatedMonthlyCostUsd: Double,
     val wasteFlags: List<String>,
     val partitions: List<PartitionAudit>
@@ -295,5 +299,6 @@ data class RawPartition(
     val replicas: List<Int>,
     val isr: List<Int>,
     val earliestOffset: Long,
-    val latestOffset: Long
+    val latestOffset: Long,
+    val lastWrittenTimestampMs: Long? = null
 )

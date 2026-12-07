@@ -52,8 +52,55 @@ object DemoClusters {
                     Thread.currentThread().interrupt()
                 }
             }
-            return supplier()
+            return applyDemoWriteTimestamps(supplier())
         }
+    }
+
+    private val demoWriteAgeDaysByTopic: Map<String, Long> = mapOf(
+        "orders.events.v2" to 0L,
+        "clickstream.raw.ingested" to 0L,
+        "inventory.reservations.v1" to 0L,
+        "orders.legacy.v1.deprecated" to 215L,     // > 6 months (STALE_6M)
+        "promo.campaign.audit.2025" to 47L,        // > 30 days (STALE_30D)
+        "shipping.carrier.rates" to 39L,           // > 30 days (STALE_30D) with active consumer
+        "payments.ledger.entries" to 0L,
+        "payments.webhooks.outbound" to 0L,
+        "payments.fx.quotes" to 0L,
+        "billing.invoices.generated" to 0L,
+        "billing.legacy.exports.2024" to 412L,     // > 1 year (STALE_1Y)
+        "search.catalog.updates" to 0L,
+        "search.suggestions.v1" to 1L,
+        "telemetry.app.spans" to 0L,
+        "ml.feature.snapshots" to 198L,            // > 6 months (STALE_6M)
+        "loadtest.q3.replay.scratch" to 385L,      // > 1 year (STALE_1Y)
+        "notifications.email.dispatch" to 0L,
+        "notifications.sms.retry.old" to 240L,     // > 6 months (STALE_6M)
+        "dev.orders.smoke" to 2L,
+        "ml.embeddings.training.v2" to 62L         // > 30 days (STALE_30D)
+    )
+
+    private fun applyDemoWriteTimestamps(telemetry: RawClusterTelemetry): RawClusterTelemetry {
+        val nowMs = telemetry.fetchedAt.toEpochMilli()
+        val stampedTopics = telemetry.topics.map { topic ->
+            val ageDays = demoWriteAgeDaysByTopic[topic.name]
+            val stampedParts = topic.partitions.map { p ->
+                val hasMessages = p.latestOffset > p.earliestOffset
+                if (!hasMessages || p.lastWrittenTimestampMs != null) {
+                    p
+                } else {
+                    val baseAgeMs = (ageDays ?: 0L) * DAY_MS
+                    // Vary slightly per partition so partition 0 holds the max record timestamp
+                    val partitionOffsetMs = if (ageDays == null || ageDays == 0L) {
+                        (p.partition + 1) * 120_000L // a few minutes ago
+                    } else {
+                        p.partition * 3_600_000L // staggered by hours across partitions
+                    }
+                    p.copy(lastWrittenTimestampMs = nowMs - baseAgeMs - partitionOffsetMs)
+                }
+            }
+            topic.copy(partitions = stampedParts)
+        }
+        return telemetry.copy(topics = stampedTopics)
     }
 
     private fun prodOrders(): RawClusterTelemetry {

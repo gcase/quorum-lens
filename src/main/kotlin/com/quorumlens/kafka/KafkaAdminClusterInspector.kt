@@ -102,12 +102,18 @@ class KafkaAdminClusterInspector(
         // 4. Topic configurations (retention, min.insync.replicas, cleanup.policy, compression)
         val topicConfigs = inspectTopicConfigs(topicNames)
 
-        // 5. Partition earliest & latest offsets (to count stored messages & identify empty topics)
+        // 5. Partition earliest, latest offsets & max record timestamps (to count messages & last-written date)
         val allTopicPartitions = topicDescriptions.values.flatMap { td ->
             td.partitions().map { TopicPartition(td.name(), it.partition()) }
         }
         val earliestOffsets = fetchOffsets(allTopicPartitions, OffsetSpec.earliest())
         val latestOffsets = fetchOffsets(allTopicPartitions, OffsetSpec.latest())
+        val nonEmptyPartitions = allTopicPartitions.filter { tp ->
+            val earliest = earliestOffsets[tp]
+            val latest = latestOffsets[tp]
+            earliest == null || latest == null || latest > earliest
+        }
+        val maxTimestamps = fetchMaxTimestamps(nonEmptyPartitions)
 
         // 6. Consumer groups & committed offsets (to detect unused/idle topics & consumer lag)
         val consumerGroupsByTopic = inspectConsumerGroupsByTopic(latestOffsets)
@@ -136,7 +142,8 @@ class KafkaAdminClusterInspector(
                     replicas = p.replicas().map { it.id() },
                     isr = p.isr().map { it.id() },
                     earliestOffset = earliest,
-                    latestOffset = maxOf(earliest, latest)
+                    latestOffset = maxOf(earliest, latest),
+                    lastWrittenTimestampMs = maxTimestamps[tp]
                 )
             }
 
@@ -360,15 +367,46 @@ class KafkaAdminClusterInspector(
         spec: OffsetSpec
     ): Map<TopicPartition, Long> {
         if (partitions.isEmpty()) return emptyMap()
-        return runCatching {
-            val request = partitions.associateWith { spec }
-            adminClient.listOffsets(request)
-                .all()
-                .get(timeoutSeconds, TimeUnit.SECONDS)
-                .mapValues { (_, info) -> maxOf(0L, info.offset()) }
-        }.onFailure {
-            logger.warn("ListOffsets failed for cluster ${definition.id}: ${it.message}")
-        }.getOrDefault(emptyMap())
+        val combined = mutableMapOf<TopicPartition, Long>()
+        for (batch in partitions.chunked(OFFSET_BATCH_SIZE)) {
+            try {
+                val request = batch.associateWith { spec }
+                adminClient.listOffsets(request)
+                    .all()
+                    .get(timeoutSeconds, TimeUnit.SECONDS)
+                    .forEach { (tp, info) -> combined[tp] = maxOf(0L, info.offset()) }
+            } catch (ex: Exception) {
+                logger.warn("ListOffsets failed for cluster ${definition.id} (batch of ${batch.size}): ${ex.message}")
+            }
+        }
+        return combined
+    }
+
+    /**
+     * Queries each partition's maximum record timestamp using Kafka's OffsetSpec.maxTimestamp() (KIP-734),
+     * supported on both Kafka 3.9 and 4.3.x without consuming any message payloads.
+     */
+    private fun fetchMaxTimestamps(
+        partitions: List<TopicPartition>
+    ): Map<TopicPartition, Long> {
+        if (partitions.isEmpty()) return emptyMap()
+        val combined = mutableMapOf<TopicPartition, Long>()
+        for (batch in partitions.chunked(OFFSET_BATCH_SIZE)) {
+            try {
+                val request = batch.associateWith { OffsetSpec.maxTimestamp() }
+                adminClient.listOffsets(request)
+                    .all()
+                    .get(timeoutSeconds, TimeUnit.SECONDS)
+                    .forEach { (tp, info) ->
+                        if (info.timestamp() > 0L) {
+                            combined[tp] = info.timestamp()
+                        }
+                    }
+            } catch (ex: Exception) {
+                logger.warn("ListOffsets(maxTimestamp) failed for cluster ${definition.id} (batch of ${batch.size}): ${ex.message}")
+            }
+        }
+        return combined
     }
 
     private fun inspectConsumerGroupsByTopic(
@@ -460,5 +498,9 @@ class KafkaAdminClusterInspector(
 
     override fun close() {
         try { adminClient.close(Duration.ofSeconds(3)) } catch (_: Exception) {}
+    }
+
+    companion object {
+        private const val OFFSET_BATCH_SIZE = 2000
     }
 }

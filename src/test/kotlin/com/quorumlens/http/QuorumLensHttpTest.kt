@@ -76,6 +76,15 @@ class QuorumLensHttpTest {
         val urpRes = app(Request(GET, "/api/clusters/prod-us-east-orders/topics?urpOnly=true"))
         assertEquals(OK, urpRes.status)
         assertTrue(urpRes.bodyString().contains("clickstream.raw.ingested"))
+
+        val stale6mRes = app(Request(GET, "/api/clusters/prod-us-east-orders/topics?stale=6m"))
+        assertEquals(OK, stale6mRes.status)
+        assertTrue(stale6mRes.bodyString().contains("orders.legacy.v1.deprecated"))
+        assertFalse(stale6mRes.bodyString().contains("orders.events.v2"))
+
+        val stale1yRes = app(Request(GET, "/api/clusters/prod-us-west-billing/topics?stale=1y"))
+        assertEquals(OK, stale1yRes.status)
+        assertTrue(stale1yRes.bodyString().contains("billing.legacy.exports.2024"))
     }
 
     @Test

@@ -134,12 +134,19 @@ object QuorumLensApp {
                     }
                     val urpOnly = req.query("urpOnly").equals("true", ignoreCase = true)
                     val azIssueOnly = req.query("azIssue").equals("true", ignoreCase = true)
+                    val staleMinDays: Long? = when (req.query("stale")?.lowercase()) {
+                        "30d" -> 30L
+                        "6m", "180d" -> 180L
+                        "1y", "365d" -> 365L
+                        else -> null
+                    }
 
                     val filtered = snapshot.topics.filter { t ->
                         (search.isNullOrEmpty() || t.name.lowercase().contains(search)) &&
                             (statusFilter == null || t.usageStatus == statusFilter) &&
                             (!urpOnly || t.underReplicatedPartitions > 0 || t.offlinePartitions > 0) &&
-                            (!azIssueOnly || !t.isAzBalanced)
+                            (!azIssueOnly || !t.isAzBalanced) &&
+                            (staleMinDays == null || (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= staleMinDays))
                     }
                     jsonOk(filtered)
                 }

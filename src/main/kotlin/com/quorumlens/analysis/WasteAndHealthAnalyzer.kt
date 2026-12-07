@@ -19,6 +19,10 @@ import com.quorumlens.model.Severity
 import com.quorumlens.model.TopicAudit
 import com.quorumlens.model.TopicPartitionKey
 import com.quorumlens.model.TopicUsageStatus
+import java.time.Duration
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import kotlin.math.roundToLong
 
 /**
@@ -168,12 +172,22 @@ class WasteAndHealthAnalyzer(
                     isOffline = isOffline,
                     isPreferredLeaderImbalanced = isPreferredImbalanced,
                     isAzBalanced = isAzBalanced,
-                    sizeBytes = sizeByTopicPartition[tpKey] ?: 0L
+                    sizeBytes = sizeByTopicPartition[tpKey] ?: 0L,
+                    lastWrittenAt = p.lastWrittenTimestampMs?.takeIf { it > 0L }?.let { Instant.ofEpochMilli(it) }
                 )
             }
 
             val totalSizeBytes = partitionAudits.sumOf { it.sizeBytes }
             val totalMessages = topic.partitions.sumOf { maxOf(0L, it.latestOffset - it.earliestOffset) }
+            val lastWrittenAt = partitionAudits.mapNotNull { it.lastWrittenAt }.maxOrNull()
+            val daysSinceLastWrite = lastWrittenAt?.let { maxOf(0L, Duration.between(it, raw.fetchedAt).toDays()) }
+            val writeStalenessTag = when {
+                daysSinceLastWrite == null -> null
+                daysSinceLastWrite >= STALE_1Y_DAYS -> TAG_STALE_1Y
+                daysSinceLastWrite >= STALE_6M_DAYS -> TAG_STALE_6M
+                daysSinceLastWrite >= STALE_30D_DAYS -> TAG_STALE_30D
+                else -> null
+            }
             val urpCount = partitionAudits.count { it.isUnderReplicated }
             val offlineCount = partitionAudits.count { it.isOffline }
             val preferredImbalanceCount = partitionAudits.count { it.isPreferredLeaderImbalanced }
@@ -200,6 +214,7 @@ class WasteAndHealthAnalyzer(
             if (usageStatus == TopicUsageStatus.UNUSED) wasteFlags += "NO_CONSUMERS"
             if (usageStatus == TopicUsageStatus.IDLE) wasteFlags += "IDLE_CONSUMERS"
             if (usageStatus == TopicUsageStatus.EMPTY) wasteFlags += "EMPTY_TOPIC"
+            if (writeStalenessTag != null) wasteFlags += writeStalenessTag
             if (!isTopicAzBalanced && allAzs.size >= 2) wasteFlags += "AZ_IMBALANCED"
 
             val retentionDays = if (topic.retentionMs > 0) topic.retentionMs / 86_400_000.0 else -1.0
@@ -244,6 +259,9 @@ class WasteAndHealthAnalyzer(
                 azImbalancedPartitions = azImbalancedPartitions,
                 isAzBalanced = isTopicAzBalanced,
                 usageStatus = usageStatus,
+                lastWrittenAt = lastWrittenAt,
+                daysSinceLastWrite = daysSinceLastWrite,
+                writeStalenessTag = writeStalenessTag,
                 estimatedMonthlyCostUsd = monthlyCost,
                 wasteFlags = wasteFlags,
                 partitions = partitionAudits
@@ -256,7 +274,7 @@ class WasteAndHealthAnalyzer(
         val totalUrps = topicAudits.sumOf { it.underReplicatedPartitions }
         val totalOffline = topicAudits.sumOf { it.offlinePartitions }
         val azViolationCount = topicAudits.count { !it.isAzBalanced && allAzs.size >= 2 }
-        val unusedTopicCount = topicAudits.count { it.usageStatus != TopicUsageStatus.ACTIVE }
+        val unusedTopicCount = topicAudits.count { it.usageStatus != TopicUsageStatus.ACTIVE || it.writeStalenessTag != null }
         val reclaimableBytes = recommendations.sumOf { it.reclaimableBytes }.coerceAtMost(totalUsedBytes)
         val monthlySavings = round2(recommendations.sumOf { it.estimatedMonthlySavingsUsd })
 
@@ -509,45 +527,68 @@ class WasteAndHealthAnalyzer(
             )
         }
 
-        // E. Unused / Idle / Empty Topics (Direct Cost & Storage Savings)
-        for (topic in topics.filter { it.usageStatus != TopicUsageStatus.ACTIVE }) {
+        // E. Unused / Idle / Empty / Stale-Write Topics (Direct Cost & Storage Savings)
+        for (topic in topics.filter { it.usageStatus != TopicUsageStatus.ACTIVE || it.writeStalenessTag != null }) {
             val reclaimable = topic.totalSizeBytes
             val savings = estimateMonthlyCost(reclaimable)
+            val staleLabel = stalenessHumanLabel(topic.writeStalenessTag)
+            val lastWrittenDate = topic.lastWrittenAt?.let { ISO_DATE_UTC.format(it) } ?: "Never"
             val severity = when {
-                reclaimable >= 100L * GB -> Severity.HIGH
-                reclaimable >= 10L * GB -> Severity.MEDIUM
+                reclaimable >= 100L * GB || (topic.writeStalenessTag == TAG_STALE_1Y && reclaimable >= 10L * GB) -> Severity.HIGH
+                reclaimable >= 10L * GB || topic.writeStalenessTag == TAG_STALE_1Y || topic.writeStalenessTag == TAG_STALE_6M -> Severity.MEDIUM
                 else -> Severity.LOW
             }
-            val label = when (topic.usageStatus) {
-                TopicUsageStatus.UNUSED -> "Unused topic '${topic.name}' has no consumer groups"
-                TopicUsageStatus.IDLE -> "Idle topic '${topic.name}' has only inactive/empty consumer groups"
-                TopicUsageStatus.EMPTY -> "Empty topic '${topic.name}' holds 0 messages (${topic.partitionCount} partitions)"
-                TopicUsageStatus.ACTIVE -> ""
+            val stalenessSuffix = if (staleLabel != null && topic.daysSinceLastWrite != null) {
+                " — no writes in ${topic.daysSinceLastWrite}d ($staleLabel)"
+            } else ""
+            val label = when {
+                topic.usageStatus == TopicUsageStatus.UNUSED ->
+                    "Unused topic '${topic.name}' has no consumer groups$stalenessSuffix"
+                topic.usageStatus == TopicUsageStatus.IDLE ->
+                    "Idle topic '${topic.name}' has only inactive/empty consumer groups$stalenessSuffix"
+                topic.usageStatus == TopicUsageStatus.EMPTY ->
+                    "Empty topic '${topic.name}' holds 0 messages (${topic.partitionCount} partitions)"
+                else ->
+                    "Stale topic '${topic.name}' has not been written to in ${topic.daysSinceLastWrite}d ($staleLabel)"
             }
+            val summaryText = if (topic.usageStatus == TopicUsageStatus.ACTIVE) {
+                "Last written on $lastWrittenDate (${topic.daysSinceLastWrite} days ago; $staleLabel). " +
+                    "Consumes ${formatBytes(reclaimable)} across ${topic.partitionCount} partitions (RF=${topic.replicationFactor}). " +
+                    "Although ${topic.activeConsumerGroups} consumer group(s) remain subscribed, no new records have been produced recently."
+            } else {
+                val writeNote = if (topic.lastWrittenAt != null) " Last written $lastWrittenDate (${topic.daysSinceLastWrite}d ago)." else ""
+                "Status: ${topic.usageStatus.name}.$writeNote Consumes ${formatBytes(reclaimable)} across " +
+                    "${topic.partitionCount} partitions (RF=${topic.replicationFactor}) with 0 active consumers. " +
+                    "Confirm no batch/Spark/Flink direct-assign readers exist before archiving or deleting."
+            }
+
+            val evidence = linkedMapOf(
+                "usageStatus" to topic.usageStatus.name,
+                "lastWritten" to lastWrittenDate,
+                "activeConsumerGroups" to topic.activeConsumerGroups.toString(),
+                "storageUsed" to formatBytes(reclaimable),
+                "storedMessages" to topic.totalMessages.toString()
+            )
+            if (staleLabel != null && topic.daysSinceLastWrite != null) {
+                evidence["staleWindow"] = "$staleLabel (${topic.daysSinceLastWrite}d)"
+            }
+
             recs += Recommendation(
                 id = nextId("unused"),
                 clusterId = raw.clusterId,
                 category = RecommendationCategory.UNUSED_TOPIC,
                 severity = severity,
                 title = label,
-                summary = "Status: ${topic.usageStatus.name}. Consumes ${formatBytes(reclaimable)} across " +
-                    "${topic.partitionCount} partitions (RF=${topic.replicationFactor}) with 0 active consumers. " +
-                    "Confirm no batch/Spark/Flink direct-assign readers exist before archiving or deleting.",
+                summary = summaryText,
                 affectedResource = topic.name,
                 reclaimableBytes = reclaimable,
                 estimatedMonthlySavingsUsd = savings,
-                evidence = mapOf(
-                    "usageStatus" to topic.usageStatus.name,
-                    "activeConsumerGroups" to topic.activeConsumerGroups.toString(),
-                    "totalConsumerGroups" to topic.totalConsumerGroups.toString(),
-                    "storageUsed" to formatBytes(reclaimable),
-                    "storedMessages" to topic.totalMessages.toString()
-                ),
+                evidence = evidence,
                 remediation = RemediationPlan(
                     summary = "Verify producer traffic & consumer offsets, shrink retention first as a soft-decommission, then delete.",
                     dryRunCommands = listOf(
                         "kafka-topics.sh --bootstrap-server $bs --describe --topic ${topic.name}",
-                        "kafka-get-offsets.sh --bootstrap-server $bs --topic ${topic.name}"
+                        "kafka-get-offsets.sh --bootstrap-server $bs --topic ${topic.name} --time -3"
                     ),
                     executionCommands = listOf(
                         "# Step 1 (safe soft-decommission): lower retention to 24h and monitor",
@@ -674,6 +715,24 @@ class WasteAndHealthAnalyzer(
     companion object {
         const val MB: Long = 1024L * 1024L
         const val GB: Long = 1024L * 1024L * 1024L
+
+        const val STALE_30D_DAYS: Long = 30L
+        const val STALE_6M_DAYS: Long = 180L
+        const val STALE_1Y_DAYS: Long = 365L
+
+        const val TAG_STALE_30D: String = "STALE_30D"
+        const val TAG_STALE_6M: String = "STALE_6M"
+        const val TAG_STALE_1Y: String = "STALE_1Y"
+
+        private val ISO_DATE_UTC: DateTimeFormatter =
+            DateTimeFormatter.ISO_LOCAL_DATE.withZone(ZoneOffset.UTC)
+
+        fun stalenessHumanLabel(tag: String?): String? = when (tag) {
+            TAG_STALE_1Y -> "> 1 year"
+            TAG_STALE_6M -> "> 6 months"
+            TAG_STALE_30D -> "> 30 days"
+            else -> null
+        }
 
         fun formatBytes(bytes: Long): String = when {
             bytes >= 1024L * GB -> String.format("%.2f TB", bytes.toDouble() / (1024.0 * GB))

@@ -88,6 +88,23 @@
     return (ms / 1000).toFixed(1) + "s";
   }
 
+  function formatLastWritten(isoStr, daysAgo) {
+    if (!isoStr) return { date: "Never", age: "no records" };
+    const date = String(isoStr).slice(0, 10);
+    if (daysAgo == null) return { date, age: "" };
+    if (daysAgo === 0) return { date, age: "today" };
+    if (daysAgo < 30) return { date, age: `${daysAgo}d ago` };
+    if (daysAgo < 365) return { date, age: `${daysAgo}d (${Math.floor(daysAgo / 30)}mo) ago` };
+    return { date, age: `${daysAgo}d (${(daysAgo / 365).toFixed(1)}y) ago` };
+  }
+
+  function renderTopicTagPill(flag) {
+    if (flag === "STALE_1Y") return `<span class="pill pill-crit" style="font-size:10px" title="No writes in 1+ year">NO WRITES 1Y+</span>`;
+    if (flag === "STALE_6M") return `<span class="pill pill-warn" style="font-size:10px" title="No writes in 6+ months">NO WRITES 6M+</span>`;
+    if (flag === "STALE_30D") return `<span class="pill pill-purple" style="font-size:10px" title="No writes in 30+ days">NO WRITES 30D+</span>`;
+    return `<span class="pill pill-warn" style="font-size:10px">${esc(flag)}</span>`;
+  }
+
   function isClusterLoading(summary) {
     return !summary || summary.loadState === "LOADING" || summary.health === "LOADING";
   }
@@ -1008,6 +1025,9 @@
     let urpCount = 0;
     let azCount = 0;
     let unusedCount = 0;
+    let stale30dCount = 0;
+    let stale6mCount = 0;
+    let stale1yCount = 0;
     let wasteCount = 0;
     for (let i = 0; i < snap.topics.length; i++) {
       const t = snap.topics[i];
@@ -1015,7 +1035,10 @@
       topicByName.set(t.name, t);
       if (t.underReplicatedPartitions > 0 || t.offlinePartitions > 0) urpCount++;
       if (!t.isAzBalanced) azCount++;
-      if (t.usageStatus !== "ACTIVE") unusedCount++;
+      if (t.usageStatus !== "ACTIVE" || t.writeStalenessTag) unusedCount++;
+      if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 30) stale30dCount++;
+      if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 180) stale6mCount++;
+      if (t.daysSinceLastWrite != null && t.daysSinceLastWrite >= 365) stale1yCount++;
       if (t.wasteFlags.length > 0) wasteCount++;
     }
 
@@ -1031,7 +1054,10 @@
               ["all", `All (${snap.topics.length.toLocaleString()})`],
               ["urp", `URP / Offline (${urpCount.toLocaleString()})`],
               ["az", `AZ Imbalanced (${azCount.toLocaleString()})`],
-              ["unused", `Unused / Idle (${unusedCount.toLocaleString()})`],
+              ["unused", `Unused / Stale (${unusedCount.toLocaleString()})`],
+              ["stale30d", `No Writes 30d+ (${stale30dCount.toLocaleString()})`],
+              ["stale6m", `No Writes 6m+ (${stale6mCount.toLocaleString()})`],
+              ["stale1y", `No Writes 1y+ (${stale1yCount.toLocaleString()})`],
               ["waste", `Has Waste Flags (${wasteCount.toLocaleString()})`]
             ]
               .map(([k, label]) => `<button class="chip ${state.topicFilter === k ? "active" : ""}" data-tfilter="${k}" type="button">${label}</button>`)
@@ -1045,13 +1071,14 @@
               <tr>
                 <th>Topic</th>
                 <th>Usage</th>
+                <th>Last Written</th>
                 <th>Parts / RF</th>
                 <th>URP / Off</th>
                 <th>AZ Spread</th>
                 <th>Disk Size</th>
                 <th>Retention</th>
                 <th>Cost / Mo</th>
-                <th>Waste Flags</th>
+                <th>Tags / Waste Flags</th>
               </tr>
             </thead>
             <tbody id="topics-tbody"></tbody>
@@ -1076,7 +1103,10 @@
         const t = snap.topics[i];
         if (filter === "urp" && t.underReplicatedPartitions <= 0 && t.offlinePartitions <= 0) continue;
         if (filter === "az" && t.isAzBalanced) continue;
-        if (filter === "unused" && t.usageStatus === "ACTIVE") continue;
+        if (filter === "unused" && t.usageStatus === "ACTIVE" && !t.writeStalenessTag) continue;
+        if (filter === "stale30d" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 30)) continue;
+        if (filter === "stale6m" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 180)) continue;
+        if (filter === "stale1y" && (t.daysSinceLastWrite == null || t.daysSinceLastWrite < 365)) continue;
         if (filter === "waste" && t.wasteFlags.length === 0) continue;
         if (needle && !t._nameLower.includes(needle)) continue;
         filtered.push(t);
@@ -1095,12 +1125,21 @@
       statusEl.textContent = needle ? `${total.toLocaleString()} match${total === 1 ? "" : "es"}` : "";
 
       if (pageSlice.length === 0) {
-        tbody.innerHTML = `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">No topics match the current filter.</td></tr>`;
+        tbody.innerHTML = `<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">No topics match the current filter.</td></tr>`;
       } else {
         const rows = new Array(pageSlice.length);
         for (let i = 0; i < pageSlice.length; i++) {
           const t = pageSlice[i];
           const usageCls = t.usageStatus === "ACTIVE" ? "pill-ok" : t.usageStatus === "EMPTY" ? "pill-neutral" : "pill-warn";
+          const lw = formatLastWritten(t.lastWrittenAt, t.daysSinceLastWrite);
+          const lwColor =
+            t.writeStalenessTag === "STALE_1Y"
+              ? "text-crit"
+              : t.writeStalenessTag === "STALE_6M"
+              ? "text-warn"
+              : t.writeStalenessTag === "STALE_30D"
+              ? "text-accent"
+              : "";
           const azBadges = [
             ...t.azSpread.map((z) => `<span class="pill pill-ok" style="font-size:10px">${esc(z.split("-").pop())}</span>`),
             ...t.missingAzs.map((z) => `<span class="pill pill-az-missing" style="font-size:10px" title="Missing AZ ${esc(z)}">✕ ${esc(z.split("-").pop())}</span>`)
@@ -1112,6 +1151,10 @@
                 <div class="muted" style="font-size:11px">${t.activeConsumerGroups} active / ${t.totalConsumerGroups} total groups · ${esc(t.compressionType)}</div>
               </td>
               <td><span class="pill ${usageCls}">${esc(t.usageStatus)}</span></td>
+              <td>
+                <div class="mono ${lwColor}" style="font-weight:600;white-space:nowrap">${esc(lw.date)}</div>
+                <div class="muted" style="font-size:11px;white-space:nowrap">${esc(lw.age)}</div>
+              </td>
               <td class="mono">${t.partitionCount} / RF ${t.replicationFactor}</td>
               <td class="mono ${t.underReplicatedPartitions > 0 || t.offlinePartitions > 0 ? "text-crit" : "text-ok"}">
                 ${t.underReplicatedPartitions} / ${t.offlinePartitions}
@@ -1122,7 +1165,7 @@
               <td class="mono">${formatUsd(t.estimatedMonthlyCostUsd)}</td>
               <td>
                 <div style="display:flex;gap:4px;flex-wrap:wrap">
-                  ${t.wasteFlags.length ? t.wasteFlags.map((f) => `<span class="pill pill-warn" style="font-size:10px">${esc(f)}</span>`).join("") : `<span class="muted">—</span>`}
+                  ${t.wasteFlags.length ? t.wasteFlags.map((f) => renderTopicTagPill(f)).join("") : `<span class="muted">—</span>`}
                 </div>
               </td>
             </tr>
@@ -1437,12 +1480,15 @@
     const bs = snap.summary.bootstrapServers.split(",")[0];
     const fileName = `reassign-az-${topic.name}.json`;
 
+    const lw = formatLastWritten(topic.lastWrittenAt, topic.daysSinceLastWrite);
+
     openDrawer(
       `TOPIC AUDIT · ${snap.summary.name}`,
       topic.name,
       `
         <div class="kv-grid">
           <div class="kv-box"><div class="kv-box-label">Usage Status</div><div class="kv-box-val">${esc(topic.usageStatus)}</div></div>
+          <div class="kv-box"><div class="kv-box-label">Last Written (Max)</div><div class="kv-box-val">${esc(lw.date)} <span class="muted" style="font-size:11px">${esc(lw.age)}</span></div></div>
           <div class="kv-box"><div class="kv-box-label">Partitions / RF</div><div class="kv-box-val">${topic.partitionCount} / RF ${topic.replicationFactor}</div></div>
           <div class="kv-box"><div class="kv-box-label">Disk Footprint</div><div class="kv-box-val">${formatBytes(topic.totalSizeBytes)}</div></div>
           <div class="kv-box"><div class="kv-box-label">Est. Cost / Mo</div><div class="kv-box-val">${formatUsd(topic.estimatedMonthlyCostUsd)}</div></div>
@@ -1477,7 +1523,7 @@
         <div class="table-wrap" style="margin-bottom:16px">
           <table>
             <thead>
-              <tr><th>Part</th><th>Leader</th><th>Replicas</th><th>ISR</th><th>AZ Spread</th><th>Status</th><th>Size</th></tr>
+              <tr><th>Part</th><th>Leader</th><th>Replicas</th><th>ISR</th><th>AZ Spread</th><th>Status</th><th>Last Written</th><th>Size</th></tr>
             </thead>
             <tbody>
               ${topic.partitions
@@ -1489,6 +1535,7 @@
                     : !p.isAzBalanced
                     ? `<span class="pill pill-warn">AZ SKEW</span>`
                     : `<span class="pill pill-ok">OK</span>`;
+                  const partDate = p.lastWrittenAt ? String(p.lastWrittenAt).slice(0, 10) : "Never";
                   return `<tr>
                     <td class="mono">${p.partition}</td>
                     <td class="mono">${p.leaderId ?? "NONE"}</td>
@@ -1496,6 +1543,7 @@
                     <td class="mono ${p.isUnderReplicated ? "text-crit" : ""}">[${p.isr.join(", ")}]</td>
                     <td class="mono" style="font-size:11px">${p.distinctRacks.map((r) => r.split("-").pop()).join(", ")}</td>
                     <td>${status}</td>
+                    <td class="mono" style="font-size:11.5px;white-space:nowrap">${esc(partDate)}</td>
                     <td class="mono">${formatBytes(p.sizeBytes)}</td>
                   </tr>`;
                 })
